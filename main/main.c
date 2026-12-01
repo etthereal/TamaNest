@@ -562,7 +562,7 @@ static inline void pm_hold(esp_pm_lock_handle_t l, bool on)
 }
 static void pm_init(void)
 {
-    esp_pm_config_t c = { .max_freq_mhz = 240, .min_freq_mhz = 80, .light_sleep_enable = true };
+    esp_pm_config_t c = { .max_freq_mhz = 240, .min_freq_mhz = 80, .light_sleep_enable = false };
     esp_err_t err = esp_pm_configure(&c);
     if (err != ESP_OK) { c.light_sleep_enable = false; err = esp_pm_configure(&c); }
     else {
@@ -578,19 +578,7 @@ static void pm_init(void)
     ESP_LOGI(TAG, "Power management (240/80 MHz, light sleep %s): %s", s_pm_awake ? "while the pet sleeps" : "off", esp_err_to_name(err));
 }
 
-static void vlcd_panel_present(const uint16_t *pal, const uint16_t *grid)
-{
-    (void)grid;
-    for (int y = 0; y < SCR_H; y++) {
-        int vy = y * VL / SCR_H;
-        uint16_t *dst = s_fb + y * SCR_W;
-        const uint8_t *src = s_vlcd + vy * VL;
-        for (int x = 0; x < SCR_W; x++) {
-            dst[x] = pal[src[x * VL / SCR_W]];
-        }
-    }
-    screen_flush();
-}
+static void vlcd_panel_present(const uint16_t *pal, const uint16_t *grid);
 /* Scale the virtual LCD 3x onto the screen. Each LCD pixel becomes a 3x3 block whose right column and
  * bottom row are a touch darker, which gives the fine pixel grid of a real LCD. */
 static const char *s_ov_text = NULL;
@@ -642,7 +630,26 @@ static bool s_show_all;
 
 /* The menu's virtual LCD sent straight to the panel (while a game owns the screen), 8 panel rows at a time. */
 
-
+static void vlcd_panel_present(const uint16_t *pal, const uint16_t *grid)
+{
+    (void)grid;
+    if (!s_disp || !s_strip) return;
+    int rows = STRIP_BYTES / (SCR_W * 2);
+    rows &= ~1;
+    if (rows < 2) rows = 2;
+    for (int Y = 0; Y < SCR_H; Y += rows) {
+        int ye = Y + rows < SCR_H ? Y + rows : SCR_H;
+        uint16_t *o = s_strip;
+        for (int yy = Y; yy < ye; yy++) {
+            const uint8_t *src = s_vlcd + (yy * VL / SCR_H) * VL;
+            for (int x = 0; x < SCR_W; x++) {
+                uint16_t c = pal[src[x * VL / SCR_W]];
+                *o++ = (uint16_t)((c >> 8) | (c << 8));
+            }
+        }
+        esp_lv_adapter_dummy_draw_blit(s_disp, 0, Y, SCR_W, ye, s_strip, true);
+    }
+}
 static void panel_fill_black(int x0, int y0, int x1, int y1)   /* [x0,x1) x [y0,y1), even coordinates */
 {
     int w = x1 - x0, rows = STRIP_BYTES / (w * 2);
@@ -1728,21 +1735,23 @@ static void tone_reset(void)
 }
 
 static bool s_awake_released;                     /* low_power released the no-light-sleep lock */
+static int s_saved_bl = 100;
 static void low_power(bool on)                    /* the pet fell asleep (game LCD off) / woke up */
 {
     if (on == s_pet_asleep) return;
     if (on) {
+        int cur = bsp_display_brightness_get();
+        if (cur > 0) s_saved_bl = cur;
+        bsp_display_brightness_set(0);
         esp_lv_adapter_pause(200);                /* also stops LVGL's 1 ms tick timer */
         s_nap_n = 0; s_nap_ms = 0;
         s_pet_asleep = true;
-        /* on USB power the chip stays out of light sleep: otherwise the USB link (and the log) drops (2026-11-22) */
-        s_awake_released = !battery_usb_power();
-        if (s_pm_awake && s_awake_released) esp_pm_lock_release(s_pm_awake);
+        s_awake_released = false;
     } else {
-        if (s_pm_awake && s_awake_released) esp_pm_lock_acquire(s_pm_awake);
         s_awake_released = false;
         s_pet_asleep = false;
         esp_lv_adapter_resume();
+        bsp_display_brightness_set(s_saved_bl > 0 ? s_saved_bl : 100);
         ESP_LOGI(TAG, "Woke up: the emulator napped %lu times, %lu ms in total", (unsigned long)s_nap_n, (unsigned long)s_nap_ms);
     }
 }
