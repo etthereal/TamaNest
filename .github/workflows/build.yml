@@ -15,8 +15,9 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Build firmware
+        shell: bash
         run: |
-          idf.py set-target esp32s3
+          source /opt/esp/idf/export.sh
           idf.py build
 
       - name: Upload firmware .bin
