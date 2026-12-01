@@ -1,0 +1,29 @@
+name: Build TamaNest
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Build firmware
+        run: |
+          idf.py set-target esp32s3
+          idf.py build
+
+      - name: Upload firmware .bin
+        uses: actions/upload-artifact@v4
+        with:
+          name: tamanest-firmware
+          path: |
+            build/bootloader/bootloader.bin
+            build/partition_table/partition-table.bin
+            build/tamanest.bin
