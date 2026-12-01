@@ -595,6 +595,8 @@ static void vlcd_panel_present(const uint16_t *pal, const uint16_t *grid)
 }
 /* Scale the virtual LCD 3x onto the screen. Each LCD pixel becomes a 3x3 block whose right column and
  * bottom row are a touch darker, which gives the fine pixel grid of a real LCD. */
+static const char *s_ov_text = NULL;
+static int s_ov_x = -1, s_ov_y = 0;
 static void vlcd_present(void)
 {
     /* with LCD LOOK / COLOUR on, the menu goes through the same colour tables as the games */
