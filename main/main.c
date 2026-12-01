@@ -591,9 +591,6 @@ static void vlcd_panel_present(const uint16_t *pal, const uint16_t *grid)
     }
     screen_flush();
 }
-        esp_lv_adapter_dummy_draw_blit(s_disp, 0, Y, SCR_W, Y + 12, s_strip, true);
-    }
-}
 /* Scale the virtual LCD 3x onto the screen. Each LCD pixel becomes a 3x3 block whose right column and
  * bottom row are a touch darker, which gives the fine pixel grid of a real LCD. */
 static const char *s_ov_text = NULL;
