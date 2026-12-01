@@ -61,6 +61,7 @@
 #include "battery_axp2101.h"
 #include "esp_pm.h"
 #include "esp_sleep.h"
+#include "driver/ledc.h"
 
 static bool shared_time(uint32_t *secs);   /* board clock as local seconds since 1970 (false if unset) */
 static int clock_minute(void);
@@ -1759,114 +1760,124 @@ static void low_power(bool on)                    /* the pet fell asleep (game L
 /* Power saving (2026-11-18): the speaker amplifier and the ES8311 codec are switched off after 1.5 s of
  * silence (esp_codec_dev_close: PA pin off, codec suspended, I2S stopped) and on again for the next sound
  * (~10 ms, well inside the 50 ms audio latency). */
-#define AUDIO_OFF_AFTER_MS 10000                 /* in games; in the menus the speaker stays on */
-static bool s_audio_open = true;                  /* opened at boot */
-#define AUDIO_WAKE_MS 150                         /* codec + amplifier need this long before sound comes out (60 cut the start) */
-static int64_t s_audio_on_at;                     /* when it was last switched on */
+#define BUZZER_GPIO 5
+static bool s_audio_open = true;
+static bool s_buz_inited = false;
+static uint32_t s_buz_hz = 0;
+static int s_buz_vol = -1;
+
+static void buzzer_init(void)
+{
+    if (s_buz_inited) return;
+    const ledc_timer_config_t tcfg = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = LEDC_TIMER_11_BIT,
+        .timer_num = LEDC_TIMER_0,
+        .freq_hz = 1000,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    ledc_timer_config(&tcfg);
+    const ledc_channel_config_t ccfg = {
+        .gpio_num = BUZZER_GPIO,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_0,
+        .intr_type = LEDC_INTR_DISABLE,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = 0,
+        .hpoint = 0,
+    };
+    ledc_channel_config(&ccfg);
+    s_buz_inited = true;
+}
+
+static void buzzer_set(uint32_t hz)
+{
+    if (!s_buz_inited) buzzer_init();
+    int vol = s_sound;
+    if (vol > 100) vol = 100;
+    if (hz <= 40 || hz >= 8000 || vol <= 0) {
+        if (s_buz_hz != 0 || s_buz_vol != 0) {
+            ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0);
+            ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+            s_buz_hz = 0;
+            s_buz_vol = 0;
+        }
+        return;
+    }
+    if (hz != s_buz_hz) {
+        ledc_set_freq(LEDC_LOW_SPEED_MODE, LEDC_TIMER_0, hz);
+        s_buz_hz = hz;
+    }
+    if (vol != s_buz_vol) {
+        uint32_t duty = (uint32_t)(1024 * vol / 100);
+        if (duty < 16) duty = 16;
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty);
+        ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+        s_buz_vol = vol;
+    }
+}
+
 static void audio_power(bool on)
 {
-    if (!s_spk_dev || on == s_audio_open) return;
-    if (on) {
-        esp_codec_dev_sample_info_t fs = { .sample_rate = AUDIO_RATE, .channel = 1, .bits_per_sample = 16 };
-        esp_codec_dev_open(s_spk_dev, &fs);
-        esp_codec_dev_set_out_vol(s_spk_dev, CODEC_VOLUME);
-        s_audio_on_at = esp_timer_get_time();
-    } else {
-        esp_codec_dev_close(s_spk_dev);
-    }
+    if (!on) buzzer_set(0);
     s_audio_open = on;
 }
 
 static void audio_task(void *arg)
 {
-    int16_t *pcm = malloc(AUDIO_CHUNK * sizeof(int16_t));
-    uint64_t aclk = 0;          /* audio's position on the guest clock (ns) */
+    (void)arg;
+    buzzer_init();
+    uint64_t aclk = 0;
     bool started = false;
-    uint32_t hz = 0;            /* tone being played */
-    uint32_t phase = 0;         /* square wave phase, 16.16 fixed point of half periods */
-    int64_t last_sound = esp_timer_get_time();   /* when a sample was last not silent */
+    uint32_t hz = 0;
 
     while (1) {
         uint32_t ghz = s_game_hz;
-        if (s_chime_req && s_spk_dev && (!s_emu_running || s_vlcd_direct)) {   /* menus, also the quick menu */
-            /* The real device's select chime (measured from a Plus Color): C6, E6, G6, ~30 ms each. */
+        if (s_chime_req && (!s_emu_running || s_vlcd_direct)) {
             s_chime_req = false;
-            if (!s_audio_open) { audio_power(true); vTaskDelay(pdMS_TO_TICKS(AUDIO_WAKE_MS)); }   /* only from the quick menu now */
-            last_sound = esp_timer_get_time();
             static const uint16_t notes[3] = { 1046, 1318, 1568 };
-            const int per_note = AUDIO_RATE * 30 / 1000, tail = AUDIO_RATE * 40 / 1000;
-            int amp = BUZZER_AMPLITUDE * s_sound / 100, n = 0;
-            uint32_t ph = 0;
             for (int k = 0; k < 3; k++) {
-                uint32_t inc = (uint32_t)(((uint64_t)notes[k] * 2 << 16) / AUDIO_RATE);
-                for (int i = 0; i < per_note; i++) {
-                    ph += inc;
-                    pcm[n++] = (int16_t)(((ph >> 16) & 1) ? amp : -amp);
-                    if (n == AUDIO_CHUNK) { esp_codec_dev_write(s_spk_dev, pcm, n * 2); n = 0; }
-                }
+                buzzer_set(notes[k]);
+                vTaskDelay(pdMS_TO_TICKS(30));
             }
-            for (int i = 0; i < tail; i++) {                /* a little silence so the last note ends cleanly */
-                pcm[n++] = 0;
-                if (n == AUDIO_CHUNK) { esp_codec_dev_write(s_spk_dev, pcm, n * 2); n = 0; }
-            }
-            if (n) esp_codec_dev_write(s_spk_dev, pcm, n * 2);
+            buzzer_set(0);
             continue;
         }
-        if (!s_spk_dev || !s_emu_running || !ghz) {
-            started = false; hz = 0;
-            if (!s_audio_open) audio_power(true);         /* menus: speaker stays on, so menu beeps are never cut */
+        if (!s_emu_running || !ghz || s_vlcd_direct) {
+            started = false;
+            hz = 0;
+            audio_power(false);
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
-        uint64_t emu = read_cycles();                                   /* guest ns */
+        uint64_t emu = read_cycles();
         uint64_t lat = (uint64_t)AUDIO_LATENCY_MS * 1000000ULL;
-        uint64_t chunk = (uint64_t)AUDIO_CHUNK * 1000000000ULL / AUDIO_RATE;   /* guest ns per chunk at real speed */
-        if (emu < lat) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
-        uint64_t target = emu - lat;
-        if (!started || target > aclk + 62 * chunk) { aclk = target > chunk ? target - chunk : 0; started = true; }
-
-        /* How much guest time this chunk covers: normally one chunk; less if the emulator is behind
-         * (sound slows down with it), a little more if we are lagging (catch up gently). */
-        uint64_t avail = target > aclk ? target - aclk : 0;
-        uint64_t adv = avail < chunk ? avail : (avail > 2 * chunk ? chunk + chunk / 4 : chunk);
-
-        if (!s_audio_open && s_pet_asleep && s_tone_tail == s_tone_head) {   /* asleep and silent: nap */
-            aclk = target;
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));   /* tone_hook wakes us for a sound */
+        if (emu < lat) {
+            buzzer_set(0);
+            vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
-        if (!s_audio_open && s_tone_tail != s_tone_head) {   /* a sound is coming: wake the speaker now */
-            audio_power(true);
-            last_sound = esp_timer_get_time();
-            /* the queued sound plays AUDIO_LATENCY_MS after it happened; hold it back a little more if
-             * that is not enough for the speaker to wake */
-            uint64_t back = (uint64_t)(AUDIO_WAKE_MS - AUDIO_LATENCY_MS + 20) * 1000000ULL;
-            aclk = aclk > back ? aclk - back : 0;
+        uint64_t target = emu - lat;
+        if (!started || target > aclk + 500000000ULL) {
+            aclk = target;
+            started = true;
         }
-        uint32_t inc = 0;
-        bool loud = false;
-        for (int i = 0; i < AUDIO_CHUNK; i++) {
-            uint64_t c = aclk + adv * (uint64_t)i / AUDIO_CHUNK;
-            while (s_tone_tail != s_tone_head) {
-                ToneEvt *ev = &s_tone_q[s_tone_tail & (TONE_Q - 1)];
-                if (ev->ns > c) break;
-                hz = ev->hz;
-                s_tone_tail++;
-            }
-            if (hz > 40 && hz < 8000) {
-                inc = (uint32_t)(((uint64_t)hz * 2 << 16) / AUDIO_RATE);   /* half periods per sample, 16.16 */
-                phase += inc;
-                { int amp = BUZZER_AMPLITUDE * s_sound / 100; pcm[i] = (int16_t)(((phase >> 16) & 1) ? amp : -amp); if (amp) loud = true; }
-            } else {
-                pcm[i] = 0;
-            }
+        if (s_pet_asleep && s_tone_tail == s_tone_head && hz == 0) {
+            aclk = target;
+            buzzer_set(0);
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+            continue;
         }
-        aclk += adv;
-        int64_t tnow = esp_timer_get_time();
-        if (loud) { last_sound = tnow; audio_power(true); }
-        if (s_audio_open && tnow - last_sound > AUDIO_OFF_AFTER_MS * 1000LL) audio_power(false);
-        if (s_audio_open) esp_codec_dev_write(s_spk_dev, pcm, AUDIO_CHUNK * sizeof(int16_t));   /* paces this loop */
-        else vTaskDelay(pdMS_TO_TICKS(AUDIO_CHUNK * 1000 / AUDIO_RATE));                       /* silent: same pace */
+        while (s_tone_tail != s_tone_head) {
+            ToneEvt *ev = &s_tone_q[s_tone_tail & (TONE_Q - 1)];
+            if (ev->ns > target) break;
+            hz = ev->hz;
+            s_tone_tail++;
+        }
+        aclk = target;
+        buzzer_set(hz);
+        TickType_t d = pdMS_TO_TICKS(2);
+        vTaskDelay(d ? d : 1);
     }
 }
 
@@ -7218,9 +7229,9 @@ void app_main(void)
         esp_codec_dev_sample_info_t fs = { .sample_rate = 16000, .channel = 1, .bits_per_sample = 16 };
         esp_codec_dev_open(s_spk_dev, &fs);
         esp_codec_dev_set_out_vol(s_spk_dev, CODEC_VOLUME);
-        xTaskCreatePinnedToCore(audio_task, "audio_task", 4096, NULL, 7, &s_audio_task_h, 0);   /* 7 (was 3): above the display (4) and ui (5) tasks - big screen changes starved it and the sound stuttered (2026-11-23) */
+       
     }
-
+xTaskCreatePinnedToCore(audio_task, "audio_task", 4096, NULL, 7, &s_audio_task_h, 0);
     s_gram = heap_caps_calloc(GRAM_W * GRAM_H, sizeof(uint16_t), MALLOC_CAP_SPIRAM);
     s_ovl_pool = heap_caps_calloc(OVL_SLOTS, OVL_SIZE, MALLOC_CAP_SPIRAM);
     rs_open();                                     /* map the ROM store now (logs its size, or why not) */
