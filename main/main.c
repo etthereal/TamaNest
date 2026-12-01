@@ -581,15 +581,16 @@ static void pm_init(void)
 static void vlcd_panel_present(const uint16_t *pal, const uint16_t *grid)
 {
     (void)grid;
-    for (int Y = 0; Y < SCR_H; Y += 12) {
-        uint16_t *o = s_strip;
-        for (int yy = Y; yy < Y + 12; yy++) {
-            const uint8_t *src = s_vlcd + (yy * VL / SCR_H) * VL;
-            for (int x = 0; x < SCR_W; x++) {
-                uint16_t c = pal[src[x * VL / SCR_W]];
-                *o++ = (uint16_t)((c >> 8) | (c << 8));
-            }
+    for (int y = 0; y < SCR_H; y++) {
+        int vy = y * VL / SCR_H;
+        uint16_t *dst = s_fb + y * SCR_W;
+        const uint8_t *src = s_vlcd + vy * VL;
+        for (int x = 0; x < SCR_W; x++) {
+            dst[x] = pal[src[x * VL / SCR_W]];
         }
+    }
+    screen_flush();
+}
         esp_lv_adapter_dummy_draw_blit(s_disp, 0, Y, SCR_W, Y + 12, s_strip, true);
     }
 }
@@ -643,26 +644,7 @@ static uint16_t (*s_gram)[GRAM_W];
 static bool s_show_all;
 
 /* The menu's virtual LCD sent straight to the panel (while a game owns the screen), 8 panel rows at a time. */
-static void vlcd_panel_present(const uint16_t *pal, const uint16_t *grid)
-{
-    for (int Y = 0; Y < SCR_H; Y += 12) {
-        uint16_t *o = s_strip;
-        for (int yy = Y; yy < Y + 12; yy++) {
-            const uint8_t *src = s_vlcd + (yy / 3) * VL;
-            bool grow = (yy % 3) == 2;
-            for (int vx = 0; vx < VL; vx++) {
-                uint16_t c = pal[src[vx]], g = grid[src[vx]];
-                c = (uint16_t)((c >> 8) | (c << 8)); g = (uint16_t)((g >> 8) | (g << 8));
-                *o++ = grow ? g : c; *o++ = grow ? g : c; *o++ = g;
-            }
-            if (s_ov_text && yy >= s_ov_y && yy < s_ov_y + 32) {   /* full-resolution title line */
-                uint16_t *row = o - SCR_W, ci = (uint16_t)((pal[2] >> 8) | (pal[2] << 8)), gi = (uint16_t)((grid[2] >> 8) | (grid[2] << 8));
-                for (int X = 0; X < SCR_W; X++) { int ov = ov_pixel(X, yy); if (ov) row[X] = ov == 1 ? ci : gi; }
-            }
-        }
-        esp_lv_adapter_dummy_draw_blit(s_disp, 0, Y, SCR_W, Y + 12, s_strip, true);
-    }
-}
+
 
 static void panel_fill_black(int x0, int y0, int x1, int y1)   /* [x0,x1) x [y0,y1), even coordinates */
 {
