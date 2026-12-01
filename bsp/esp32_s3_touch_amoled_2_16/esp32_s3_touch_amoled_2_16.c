@@ -22,6 +22,7 @@
 #include "bsp_err_check.h"
 #include "bsp/display.h"
 #include "bsp/touch.h"
+#include "driver/ledc.h"
 
 static const char *TAG = "ESP32-S3-LCD-1.3";
 
@@ -250,18 +251,51 @@ esp_codec_dev_handle_t bsp_audio_codec_microphone_init(void)
     return NULL;
 }
 
+static bool s_bl_inited = false;
+
 esp_err_t bsp_display_brightness_init(void)
 {
+    if (!s_bl_inited && BSP_LCD_BACKLIGHT != GPIO_NUM_NC)
+    {
+        const ledc_timer_config_t lcd_backlight_timer = {
+            .speed_mode = LEDC_LOW_SPEED_MODE,
+            .duty_resolution = LEDC_TIMER_10_BIT,
+            .timer_num = LEDC_TIMER_1,
+            .freq_hz = 5000,
+            .clk_cfg = LEDC_AUTO_CLK,
+        };
+        ESP_ERROR_CHECK(ledc_timer_config(&lcd_backlight_timer));
+
+        const ledc_channel_config_t lcd_backlight_channel = {
+            .gpio_num = BSP_LCD_BACKLIGHT,
+            .speed_mode = LEDC_LOW_SPEED_MODE,
+            .channel = LEDC_CHANNEL_1,
+            .intr_type = LEDC_INTR_DISABLE,
+            .timer_sel = LEDC_TIMER_1,
+            .duty = 0,
+            .hpoint = 0,
+        };
+        ESP_ERROR_CHECK(ledc_channel_config(&lcd_backlight_channel));
+        s_bl_inited = true;
+    }
     bsp_display_brightness_set(100);
     return ESP_OK;
 }
 
 esp_err_t bsp_display_brightness_set(int brightness_percent)
 {
+    if (brightness_percent > 100) brightness_percent = 100;
+    if (brightness_percent < 0) brightness_percent = 0;
+
     if (BSP_LCD_BACKLIGHT != GPIO_NUM_NC)
     {
-        gpio_set_direction(BSP_LCD_BACKLIGHT, GPIO_MODE_OUTPUT);
-        gpio_set_level(BSP_LCD_BACKLIGHT, brightness_percent > 0 ? 1 : 0);
+        if (!s_bl_inited)
+        {
+            bsp_display_brightness_init();
+        }
+        uint32_t duty = (uint32_t)((brightness_percent * 1023) / 100);
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, duty);
+        ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
     }
     brightness = (uint8_t)(brightness_percent * 255 / 100);
     return ESP_OK;
