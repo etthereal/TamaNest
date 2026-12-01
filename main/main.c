@@ -73,9 +73,9 @@ static const char *TAG = "TamaNest";
 
 /* Hardware keys on the top edge, seen from the screen side: left = A, middle = B, right = C.
  * (The schematic's board drawing is the back view, so its left/right are mirrored.) */
-#define KEY_A_GPIO 0    /* "BOOT" */
-#define KEY_B_GPIO 16   /* "PWR": also the power button, so never use a long hold on B */
-#define KEY_C_GPIO 18   /* "IO18" */
+#define KEY_A_GPIO 3    /* "BOOT" */
+#define KEY_B_GPIO 2   /* "PWR": also the power button, so never use a long hold on B */
+#define KEY_C_GPIO 1   /* "IO18" */
 #define MENU_HOLD_MS 2000   /* in a game: C held this long = quick menu; C tap then C held = back to the ROM menu */
 #define DOUBLE_TAP_MS 500   /* the tap before the hold must be shorter than this, and the gap too */
 
@@ -116,24 +116,24 @@ static const char *const DRAW_MODE_NAME[3] = { "AUTHENTIC", "BALANCED", "SMOOTH"
 static volatile bool s_ready_big;                 /* a big window (2048+ pixels) finished since the last frame */
 static int s_size_q = 12;                         /* SIZE: game scale in quarters: 12 = 3x (default), 13, 14, 15 = 3.75x (fullscreen) */
 static int s_area, s_ax;                          /* game area width/height on the panel and its left/top edge */
-static uint8_t s_srcx[480], s_edge[480];          /* panel pixel -> game pixel; 1 = last panel pixel of a game pixel (LCD grid) */
-static uint16_t s_pstart[GRAM_W + 1];             /* first panel pixel of each game pixel */
+static uint8_t s_srcx[240], s_edge[240];
+static uint16_t s_pstart[GRAM_W + 1];
 static void size_tables(void)
 {
-    s_area = GRAM_W * s_size_q / 4; s_area &= ~1; s_ax = ((480 - s_area) / 2) & ~1;   /* 480 = SCR_W */
+    s_area = 240; s_ax = 0;
     for (int p = 0; p < s_area; p++) s_srcx[p] = (uint8_t)(p * GRAM_W / s_area);
     for (int p = 0; p < s_area; p++) s_edge[p] = (p + 1 == s_area) || s_srcx[p + 1] != s_srcx[p];
     for (int sx = 0, p = 0; sx <= GRAM_W; sx++) { while (p < s_area && s_srcx[p] < sx) p++; s_pstart[sx] = (uint16_t)p; }
 }
-static bool s_shell_on = true;                    /* SHELL: coloured border around the game */
-static bool s_battery_on = true;                  /* BATTERY: indicator during play */
+static bool s_shell_on = false;
+static bool s_battery_on = false;
 static uint16_t s_shell_rom_col;                  /* this ROM's shell colour */
 static int s_loader = 1;                           /* loading animation: 0 ROLL (end over end), 1 SPIN (default, owner 2026-11-23); NVS settings/loader */
 static int s_menu_bar = 2;                         /* launcher top bar: 0 plain, 1 light band, 2 dark band (default), 3 light band + line,
                                                     * 4 mid band with light text, 5 a line only */
 static int s_rom_order;                            /* ROM list: 0 oldest first (default), 1 newest first, 2 A-Z */
 static const bool s_heart_out = false;             /* status bars: heart inside the 4-bowl height (IN, owner's pick 2026-11-22) */
-static bool s_bars_on = true;                     /* STATUS BARS: hunger bowls left, happiness gauge right (Plus Color) */
+static bool s_bars_on = false;                     /* STATUS BARS: hunger bowls left, happiness gauge right (Plus Color) */
 static volatile bool s_bars_redraw;
 #define OSC3_4U 30000000u                          /* 4U / 4U+ crystal (Paramix-Studio: "the 4U runs at 30 MHz"); was 18.432 MHz
                                                     * like the iD L until 2026-11-22, so 4U+ ran at ~61% speed */
@@ -147,7 +147,7 @@ static volatile int s_bar_game;                    /* status bars for: 0 none, 1
 static volatile bool s_bars_wait_frame;            /* home <-> away: switch the bars with the first big screen update */
 static volatile int s_bars_shown_loc = 0;          /* the location the bars currently follow (1 = away: hidden) */
 static int64_t s_bars_wait_since;
-static bool s_game_clock = true;                  /* GAME CLOCK: time in the top-left border during play */
+static bool s_game_clock = false;                  /* GAME CLOCK: time in the top-left border during play */
 static volatile bool s_clock_redraw;
 /* SCREENSHOT countdown (owner 2026-11-23): quick menu -> 3, 2, 1 in the border clock -> picture -> camera + OK */
 static volatile int64_t s_shot_at;                 /* when to take it (0 = no countdown) */
@@ -160,15 +160,15 @@ static volatile int64_t s_ui_poke;                 /* last touch on the screen (
 static bool s_sd_ok;                               /* the SD card mounted (FAT32) */
 static esp_err_t s_sd_err;                         /* why not: ESP_FAIL = a card that is not FAT32, else no card */
 static bool s_game_restored;                       /* the running game came from a save (not a fresh start) */                 /* USB DRIVE mode: the computer owns the SD card - no SD writes, no menu sleep */
-static bool s_flip = true;                        /* BUTTONS (default BOTTOM, owner 2026-11-22): false = buttons on top, true = bottom (screen turned 180) */
+static bool s_flip = false;                        /* BUTTONS (default BOTTOM, owner 2026-11-22): false = buttons on top, true = bottom (screen turned 180) */
 static volatile bool s_vlcd_direct;               /* menus drawn straight to the panel (quick menu over a running game) */
 static uint16_t *s_grid_lut;                      /* same, for the gaps between LCD pixels */
 static volatile int s_sound = 50;                  /* percent (OFF/10/25/50/75/100); default 50 (owner 2026-11-22) */
 static volatile bool s_chime_req;                  /* play the Tamagotchi "select" chime (menu preview) */
 
-#define SCR_W 480
-#define SCR_H 480
-#define GAME_SCALE 3                                   /* 128x128 game screen -> 384x384 */
+#define SCR_W 240
+#define SCR_H 240
+#define GAME_SCALE 1
 #define GAME_X ((SCR_W - GRAM_W * GAME_SCALE) / 2)
 #define GAME_Y ((SCR_H - GRAM_H * GAME_SCALE) / 2)
 #define IC_COG      "\x01"   /* cog: ring with teeth, round hole */
@@ -578,25 +578,20 @@ static void pm_init(void)
     ESP_LOGI(TAG, "Power management (240/80 MHz, light sleep %s): %s", s_pm_awake ? "while the pet sleeps" : "off", esp_err_to_name(err));
 }
 
-static void vlcd_panel_present(const uint16_t *pal, const uint16_t *grid);
-/* A line of menu-font text drawn at full panel resolution, 4 panel pixels per font pixel (menu text is 3, double
- * size 6): the loading screen's title (2026-11-22). 0 = no text here, 1 = ink, 2 = grid line of an ink pixel. */
-static const char *s_ov_text;
-static int s_ov_y;                                 /* panel y of its top */
-static int s_ov_x = -1;                            /* panel x of its left edge, -1 = centred (TamaNest title: left) */
-static inline int ov_pixel(int X, int Y)
+static void vlcd_panel_present(const uint16_t *pal, const uint16_t *grid)
 {
-    /* each glyph is 7 font pixels + 1 blank column, so advance 8 (was 7: wide letters touched, owner 2026-11-22);
-     * long lines drop to 3 panel pixels per font pixel so they stay inside the screen */
-    int n = (int)strlen(s_ov_text);
-    const int sc = n * 32 - 4 <= 440 ? 4 : 3, adv = 8 * sc;
-    int x0 = s_ov_x >= 0 ? s_ov_x : (SCR_W - (n * adv - sc)) / 2;
-    if (Y < s_ov_y || Y >= s_ov_y + 8 * sc || X < x0 || X >= x0 + n * adv) return 0;
-    int k = (X - x0) / adv, cx = ((X - x0) % adv) / sc, cy = (Y - s_ov_y) / sc;
-    unsigned ch = (unsigned char)s_ov_text[k];
-    if (ch < 32 || ch > 127) return 0;
-    if (!(font_menu[ch - 32][cy] & (0x80 >> cx))) return 0;
-    return ((X - x0) % sc == sc - 1 || (Y - s_ov_y) % sc == sc - 1) ? 2 : 1;
+    (void)grid;
+    for (int Y = 0; Y < SCR_H; Y += 12) {
+        uint16_t *o = s_strip;
+        for (int yy = Y; yy < Y + 12; yy++) {
+            const uint8_t *src = s_vlcd + (yy * VL / SCR_H) * VL;
+            for (int x = 0; x < SCR_W; x++) {
+                uint16_t c = pal[src[x * VL / SCR_W]];
+                *o++ = (uint16_t)((c >> 8) | (c << 8));
+            }
+        }
+        esp_lv_adapter_dummy_draw_blit(s_disp, 0, Y, SCR_W, Y + 12, s_strip, true);
+    }
 }
 /* Scale the virtual LCD 3x onto the screen. Each LCD pixel becomes a 3x3 block whose right column and
  * bottom row are a touch darker, which gives the fine pixel grid of a real LCD. */
@@ -617,20 +612,14 @@ static void vlcd_present(void)
     }
     if (s_vlcd_direct) { vlcd_panel_present(pal, grid); return; }
     bsp_display_lock(-1);
-    for (int vy = 0; vy < VL; vy++) {
-        uint16_t *r0 = s_fb + (vy * 3) * SCR_W, *r1 = r0 + SCR_W, *r2 = r1 + SCR_W;
+   for (int y = 0; y < SCR_H; y++) {
+        int vy = y * VL / SCR_H;
+        uint16_t *dst = s_fb + y * SCR_W;
         const uint8_t *src = s_vlcd + vy * VL;
-        for (int vx = 0; vx < VL; vx++) {
-            uint16_t c = pal[src[vx]], g = grid[src[vx]];
-            int x = vx * 3;
-            r0[x] = c; r0[x + 1] = c; r0[x + 2] = g;
-            r1[x] = c; r1[x + 1] = c; r1[x + 2] = g;
-            r2[x] = g; r2[x + 1] = g; r2[x + 2] = g;
+        for (int x = 0; x < SCR_W; x++) {
+            dst[x] = pal[src[x * VL / SCR_W]];
         }
     }
-    if (s_ov_text)                                 /* full-resolution title line */
-        for (int Y = s_ov_y; Y < s_ov_y + 32 && Y < SCR_H; Y++)
-            for (int X = 0; X < SCR_W; X++) { int o = ov_pixel(X, Y); if (o) s_fb[Y * SCR_W + X] = o == 1 ? pal[2] : grid[2]; }
     screen_flush();
     bsp_display_unlock();
 }
@@ -865,8 +854,10 @@ static void bat_icon(uint8_t *px, int stride, int pct, uint8_t o, uint8_t mono, 
 #undef P
 }
 
-static void battery_draw(void)                    /* in game, from the display task */
+static void battery_draw(void)  /* in game, from the display task */
+
 {
+return;
     if (s_bat_pct == -2 || !s_battery_on || s_size_q != 12) return;
     static uint8_t px[BAT_VH][BAT_VW];
     memset(px, 0, sizeof px);
@@ -994,6 +985,7 @@ extern esp_lcd_panel_io_handle_t bsp_display_get_io(void);
 #define GCLK_VH 8
 static void game_clock_draw(void)
 {
+return;
     if (s_size_q != 12) return;                    /* bigger sizes: no border */
     int m = s_game_clock ? clock_minute() : -1;
     vlcd_rect(0, 0, GCLK_VW, GCLK_VH, 0);         /* s_vlcd is free while a game runs: use its corner */
@@ -1082,6 +1074,7 @@ static volatile bool s_care_redraw;                /* EZCARE cured the pet: a sh
 
 static void bars_draw(void)                        /* display task */
 {
+return;
     if (!s_bars_on || !s_bar_game || s_size_q != 12) return;
     const bool ps = s_bar_game == 2, idl = s_bar_game == 3, u4 = s_bar_game == 4;
     const uint16_t (*icons)[16][16] = (ps || u4) ? FOOD_BALL : FOOD_BOWL;   /* rice balls: P's, 4U; rice bowls: Plus Color, iD L */
@@ -1280,6 +1273,7 @@ static void bezel_rect(int x0, int y0, int x1, int y1)    /* render [x0,x1)x[y0,
 
 static void bezel_draw(void)
 {
+return; 
     if (s_size_q != 12) return;                    /* bigger sizes: black around the game */
     if (!s_bezel_col) return;
     const int ge = GAME_Y + GRAM_H * GAME_SCALE;   /* 432 */
@@ -1296,7 +1290,7 @@ static void bezel_draw(void)
 #define PANEL_WAKE_MS 80
 static bool s_panel_asleep;
 static int64_t s_panel_t;                          /* when it went to sleep / was told to wake */
-static void panel_cmd(uint8_t c) { esp_lcd_panel_io_tx_param(bsp_display_get_io(), (int)((0x02u << 24) | ((uint32_t)c << 8)), NULL, 0); }
+static void panel_cmd(uint8_t c) { (void)c; return; }
 static void panel_sleep(void)
 {
     if (s_panel_asleep) return;
@@ -5793,6 +5787,7 @@ static void net_ui_end(void)
 static lv_indev_t *s_touch;
 static void touch_enable(bool on)
 {
+    (void)on; return;
     if (on) { gpio_set_level(BSP_LCD_TOUCH_RST, 1); vTaskDelay(pdMS_TO_TICKS(120)); }   /* chip starts up */
     bsp_display_lock(-1);
     s_touch = bsp_display_get_input_dev();
@@ -7156,8 +7151,8 @@ void app_main(void)
         lv_indev_t *indev = bsp_display_get_input_dev();
         if (indev) lv_indev_enable(indev, false);
         bsp_display_unlock();
-        gpio_set_direction(BSP_LCD_TOUCH_RST, GPIO_MODE_OUTPUT);
-        gpio_set_level(BSP_LCD_TOUCH_RST, 0);
+       // gpio_set_direction(BSP_LCD_TOUCH_RST, GPIO_MODE_OUTPUT);
+        // gpio_set_level(BSP_LCD_TOUCH_RST, 0);
         ESP_LOGI(TAG, "Touch controller off (held in reset)");
     }
     {   /* power saving: chips we never use. ES7210 microphone ADC (I2C 0x40): the codec driver's own stop
