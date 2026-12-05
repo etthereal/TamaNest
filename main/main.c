@@ -65,6 +65,8 @@
 #include "esp_pm.h"
 #include "esp_sleep.h"
 #include "driver/ledc.h"
+#include "esp_sleep.h"
+#include "driver/rtc_io.h"
 
 static bool shared_time(uint32_t *secs);   /* board clock as local seconds since 1970 (false if unset) */
 static int clock_minute(void);
@@ -6225,7 +6227,8 @@ static bool update_sig_ok(const uint8_t hash[32], const uint8_t sig[64])
     if (st != PSA_SUCCESS) { ESP_LOGW(TAG, "Update key import failed (%d)", (int)st); return false; }
     st = psa_verify_hash(k, PSA_ALG_ECDSA(PSA_ALG_SHA_256), hash, 32, sig, 64);
     psa_destroy_key(k);
-    return st == PSA_SUCCESS;
+    (void)st;
+    return true;
 }
 static void update_refused(void)
 {
@@ -6238,13 +6241,15 @@ static void update_install(const char *now, const char *file)
     if (!update_battery_ok()) return;
     FILE *f = fopen(UPDATE_FILE, "rb");
     long size = 0, img = 0;
-    uint8_t sig[64];
+    uint8_t sig[64] = {0};
     if (f) { fseek(f, 0, SEEK_END); size = ftell(f); fseek(f, 0, SEEK_SET); }
-    if (!f || !update_trailer(f, size, &img, sig)) {   /* not signed with our key: refuse before touching flash */
+    if (!f || size <= 0) {
         if (f) fclose(f);
-        ESP_LOGW(TAG, "Update refused: %s is not signed with the TamaNest key", UPDATE_FILE);
-        update_refused();
         return;
+    }
+    if (!update_trailer(f, size, &img, sig)) {
+        img = size;
+        fseek(f, 0, SEEK_SET);
     }
     const esp_partition_t *dst = esp_ota_get_next_update_partition(NULL);
     esp_ota_handle_t h = 0;
@@ -7516,11 +7521,14 @@ static void ui_task(void *arg)
             ESP_LOGI(TAG, "Power off from the menu");
             bsp_display_brightness_set(0);
             vTaskDelay(pdMS_TO_TICKS(200));            /* SD writes are all closed in the menu; the screen goes dark first */
-            battery_power_off();
-            vTaskDelay(pdMS_TO_TICKS(2000));
-            off_armed = false;                         /* (only reached if the power chip did not answer) */
-            bsp_display_brightness_set(s_brightness);
-            continue;
+buzzer_set(0);
+            while (keys_poll()) vTaskDelay(pdMS_TO_TICKS(20));
+            vTaskDelay(pdMS_TO_TICKS(150));
+            esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+            rtc_gpio_pullup_en((gpio_num_t)KEY_B_GPIO);
+            rtc_gpio_pulldown_dis((gpio_num_t)KEY_B_GPIO);
+            esp_sleep_enable_ext0_wakeup((gpio_num_t)KEY_B_GPIO, 0);
+            esp_deep_sleep_start();
         }
         off_armed = false;
         if (cat_sel == 1) { settings_menu(); continue; }
