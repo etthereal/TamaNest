@@ -64,6 +64,7 @@
 #include "battery_axp2101.h"
 #include "esp_pm.h"
 #include "esp_sleep.h"
+#include "driver/ledc.h"
 
 static bool shared_time(uint32_t *secs);   /* board clock as local seconds since 1970 (false if unset) */
 static int clock_minute(void);
@@ -76,17 +77,10 @@ static const char *TAG = "TamaNest";
 
 /* Hardware keys on the top edge, seen from the screen side: left = A, middle = B, right = C.
  * (The schematic's board drawing is the back view, so its left/right are mirrored.) */
-#if CONFIG_TAMANEST_BOARD_LCD154   /* Waveshare ESP32-S3-Touch-LCD-1.54: BOOT, PWR, PLUS (all pressed = low) */
-#define KEY_A_GPIO 0    /* "BOOT" */
-#define KEY_B_GPIO 5    /* "PWR" */
-#define KEY_C_GPIO 4    /* "PLUS" */
+#define KEY_A_GPIO 3    /* "BOOT" */
+#define KEY_B_GPIO 2   /* "PWR": also the power button, so never use a long hold on B */
+#define KEY_C_GPIO 1   /* "IO18" */
 #define KEY_IDLE_LEVELS { 1, 1, 1 }
-#else
-#define KEY_A_GPIO 0    /* "BOOT" */
-#define KEY_B_GPIO 16   /* "PWR": also the power button, so never use a long hold on B */
-#define KEY_C_GPIO 18   /* "IO18" */
-#define KEY_IDLE_LEVELS { 1, 0, 1 }
-#endif
 #define MENU_HOLD_MS 2000   /* in a game: C held this long = quick menu; C tap then C held = back to the ROM menu */
 #define DOUBLE_TAP_MS 500   /* the tap before the hold must be shorter than this, and the gap too */
 
@@ -146,24 +140,24 @@ static const char *const DRAW_MODE_NAME[3] = { "AUTHENTIC", "BALANCED", "SMOOTH"
 static volatile bool s_ready_big;                 /* a big window (2048+ pixels) finished since the last frame */
 static int s_size_q = 12;                         /* SIZE: game scale in quarters: 12 = 3x (default), 13, 14, 15 = 3.75x (fullscreen) */
 static int s_area, s_ax;                          /* game area width/height on the panel and its left/top edge */
-static uint8_t s_srcx[480], s_edge[480];          /* panel pixel -> game pixel; 1 = last panel pixel of a game pixel (LCD grid) */
-static uint16_t s_pstart[GRAM_W + 1];             /* first panel pixel of each game pixel */
+static uint8_t s_srcx[240], s_edge[240];
+static uint16_t s_pstart[GRAM_W + 1];
 static void size_tables(void)
 {
-    s_area = GRAM_W * s_size_q / 4; s_area &= ~1; s_ax = ((480 - s_area) / 2) & ~1;   /* 480 = SCR_W */
+    s_area = 240; s_ax = 0;
     for (int p = 0; p < s_area; p++) s_srcx[p] = (uint8_t)(p * GRAM_W / s_area);
     for (int p = 0; p < s_area; p++) s_edge[p] = (p + 1 == s_area) || s_srcx[p + 1] != s_srcx[p];
     for (int sx = 0, p = 0; sx <= GRAM_W; sx++) { while (p < s_area && s_srcx[p] < sx) p++; s_pstart[sx] = (uint16_t)p; }
 }
-static bool s_shell_on = true;                    /* SHELL: coloured border around the game */
-static bool s_battery_on = true;                  /* BATTERY: indicator during play */
+static bool s_shell_on = false;
+static bool s_battery_on = false;
 static uint16_t s_shell_rom_col;                  /* this ROM's shell colour */
 static int s_loader = 1;                           /* loading animation: 0 ROLL (end over end), 1 SPIN (default, owner 2026-11-23); NVS settings/loader */
 static int s_menu_bar = 2;                         /* launcher top bar: 0 plain, 1 light band, 2 dark band (default), 3 light band + line,
                                                     * 4 mid band with light text, 5 a line only */
 static int s_rom_order;                            /* ROM list: 0 oldest first (default), 1 newest first, 2 A-Z */
 static const bool s_heart_out = false;             /* status bars: heart inside the 4-bowl height (IN, owner's pick 2026-11-22) */
-static bool s_bars_on = true;                     /* STATUS BARS: hunger bowls left, happiness gauge right (Plus Color) */
+static bool s_bars_on = false;                     /* STATUS BARS: hunger bowls left, happiness gauge right (Plus Color) */
 static volatile bool s_bars_redraw;
 #define OSC3_4U 30000000u                          /* 4U / 4U+ crystal (Paramix-Studio: "the 4U runs at 30 MHz"); was 18.432 MHz
                                                     * like the iD L until 2026-11-22, so 4U+ ran at ~61% speed */
@@ -178,7 +172,7 @@ static volatile bool s_bar_4u_fan;                 /* 4U (not 4U+): its happines
 static volatile bool s_bars_wait_frame;            /* home <-> away: switch the bars with the first big screen update */
 static volatile int s_bars_shown_loc = 0;          /* the location the bars currently follow (1 = away: hidden) */
 static int64_t s_bars_wait_since;
-static bool s_game_clock = true;                  /* GAME CLOCK: time in the top-left border during play */
+static bool s_game_clock = false;                  /* GAME CLOCK: time in the top-left border during play */
 static volatile bool s_fast_menus = true;          /* FAST MENUS (Meets / On, EXTRAS in a game): the game's CPU up to 4x faster than the toy's
                                                     * while the ESP has room - menu pages are drawn by the CPU and open sooner */
 static volatile bool s_clock_redraw;
@@ -193,15 +187,15 @@ static volatile int64_t s_ui_poke;                 /* last touch on the screen (
 static bool s_sd_ok;                               /* the SD card mounted (FAT32) */
 static esp_err_t s_sd_err;                         /* why not: ESP_FAIL = a card that is not FAT32, else no card */
 static bool s_game_restored;                       /* the running game came from a save (not a fresh start) */                 /* USB DRIVE mode: the computer owns the SD card - no SD writes, no menu sleep */
-static bool s_flip = true;                        /* BUTTONS (default BOTTOM, owner 2026-11-22): false = buttons on top, true = bottom (screen turned 180) */
+static bool s_flip = false;                        /* BUTTONS (default BOTTOM, owner 2026-11-22): false = buttons on top, true = bottom (screen turned 180) */
 static volatile bool s_vlcd_direct;               /* menus drawn straight to the panel (quick menu over a running game) */
 static uint16_t *s_grid_lut;                      /* same, for the gaps between LCD pixels */
 static volatile int s_sound = 50;                  /* percent (OFF/10/25/50/75/100); default 50 (owner 2026-11-22) */
 static volatile bool s_chime_req;                  /* play the Tamagotchi "select" chime (menu preview) */
 
-#define SCR_W 480
-#define SCR_H 480
-#define GAME_SCALE 3                                   /* 128x128 game screen -> 384x384 */
+#define SCR_W 240
+#define SCR_H 240
+#define GAME_SCALE 1
 #define GAME_X ((SCR_W - GRAM_W * GAME_SCALE) / 2)
 #define GAME_Y ((SCR_H - GRAM_H * GAME_SCALE) / 2)
 #define IC_COG      "\x01"   /* cog: ring with teeth, round hole */
@@ -635,7 +629,7 @@ static inline void pm_hold(esp_pm_lock_handle_t l, bool on)
 }
 static void pm_init(void)
 {
-    esp_pm_config_t c = { .max_freq_mhz = 240, .min_freq_mhz = 80, .light_sleep_enable = true };
+    esp_pm_config_t c = { .max_freq_mhz = 240, .min_freq_mhz = 80, .light_sleep_enable = false };
     esp_err_t err = esp_pm_configure(&c);
     if (err != ESP_OK) { c.light_sleep_enable = false; err = esp_pm_configure(&c); }
     else {
@@ -652,27 +646,10 @@ static void pm_init(void)
 }
 
 static void vlcd_panel_present(const uint16_t *pal, const uint16_t *grid);
-/* A line of menu-font text drawn at full panel resolution, 4 panel pixels per font pixel (menu text is 3, double
- * size 6): the loading screen's title (2026-11-22). 0 = no text here, 1 = ink, 2 = grid line of an ink pixel. */
-static const char *s_ov_text;
-static int s_ov_y;                                 /* panel y of its top */
-static int s_ov_x = -1;                            /* panel x of its left edge, -1 = centred (TamaNest title: left) */
-static inline int ov_pixel(int X, int Y)
-{
-    /* each glyph is 7 font pixels + 1 blank column, so advance 8 (was 7: wide letters touched, owner 2026-11-22);
-     * long lines drop to 3 panel pixels per font pixel so they stay inside the screen */
-    int n = (int)strlen(s_ov_text);
-    const int sc = n * 32 - 4 <= 440 ? 4 : 3, adv = 8 * sc;
-    int x0 = s_ov_x >= 0 ? s_ov_x : (SCR_W - (n * adv - sc)) / 2;
-    if (Y < s_ov_y || Y >= s_ov_y + 8 * sc || X < x0 || X >= x0 + n * adv) return 0;
-    int k = (X - x0) / adv, cx = ((X - x0) % adv) / sc, cy = (Y - s_ov_y) / sc;
-    unsigned ch = (unsigned char)s_ov_text[k];
-    if (ch < 32 || ch > 127) return 0;
-    if (!(font_menu[ch - 32][cy] & (0x80 >> cx))) return 0;
-    return ((X - x0) % sc == sc - 1 || (Y - s_ov_y) % sc == sc - 1) ? 2 : 1;
-}
 /* Scale the virtual LCD 3x onto the screen. Each LCD pixel becomes a 3x3 block whose right column and
  * bottom row are a touch darker, which gives the fine pixel grid of a real LCD. */
+static const char *s_ov_text = NULL;
+static int s_ov_x = -1, s_ov_y = 0;
 static void vlcd_present(void)
 {
     /* with LCD LOOK / COLOUR on, the menu goes through the same colour tables as the games */
@@ -690,20 +667,14 @@ static void vlcd_present(void)
     }
     if (s_vlcd_direct) { vlcd_panel_present(pal, grid); return; }
     bsp_display_lock(-1);
-    for (int vy = 0; vy < VL; vy++) {
-        uint16_t *r0 = s_fb + (vy * 3) * SCR_W, *r1 = r0 + SCR_W, *r2 = r1 + SCR_W;
+   for (int y = 0; y < SCR_H; y++) {
+        int vy = y * VL / SCR_H;
+        uint16_t *dst = s_fb + y * SCR_W;
         const uint8_t *src = s_vlcd + vy * VL;
-        for (int vx = 0; vx < VL; vx++) {
-            uint16_t c = pal[src[vx]], g = grid[src[vx]];
-            int x = vx * 3;
-            r0[x] = c; r0[x + 1] = c; r0[x + 2] = g;
-            r1[x] = c; r1[x + 1] = c; r1[x + 2] = g;
-            r2[x] = g; r2[x + 1] = g; r2[x + 2] = g;
+        for (int x = 0; x < SCR_W; x++) {
+            dst[x] = pal[src[x * VL / SCR_W]];
         }
     }
-    if (s_ov_text)                                 /* full-resolution title line */
-        for (int Y = s_ov_y; Y < s_ov_y + 32 && Y < SCR_H; Y++)
-            for (int X = 0; X < SCR_W; X++) { int o = ov_pixel(X, Y); if (o) s_fb[Y * SCR_W + X] = o == 1 ? pal[2] : grid[2]; }
     screen_flush();
     bsp_display_unlock();
 }
@@ -725,27 +696,27 @@ static uint16_t (*s_gram)[GRAM_W];
 static bool s_show_all;
 
 /* The menu's virtual LCD sent straight to the panel (while a game owns the screen), 8 panel rows at a time. */
+
 static void vlcd_panel_present(const uint16_t *pal, const uint16_t *grid)
 {
-    for (int Y = 0; Y < SCR_H; Y += 12) {
+    (void)grid;
+    if (!s_disp || !s_strip) return;
+    int rows = STRIP_BYTES / (SCR_W * 2);
+    rows &= ~1;
+    if (rows < 2) rows = 2;
+    for (int Y = 0; Y < SCR_H; Y += rows) {
+        int ye = Y + rows < SCR_H ? Y + rows : SCR_H;
         uint16_t *o = s_strip;
-        for (int yy = Y; yy < Y + 12; yy++) {
-            const uint8_t *src = s_vlcd + (yy / 3) * VL;
-            bool grow = (yy % 3) == 2;
-            for (int vx = 0; vx < VL; vx++) {
-                uint16_t c = pal[src[vx]], g = grid[src[vx]];
-                c = (uint16_t)((c >> 8) | (c << 8)); g = (uint16_t)((g >> 8) | (g << 8));
-                *o++ = grow ? g : c; *o++ = grow ? g : c; *o++ = g;
-            }
-            if (s_ov_text && yy >= s_ov_y && yy < s_ov_y + 32) {   /* full-resolution title line */
-                uint16_t *row = o - SCR_W, ci = (uint16_t)((pal[2] >> 8) | (pal[2] << 8)), gi = (uint16_t)((grid[2] >> 8) | (grid[2] << 8));
-                for (int X = 0; X < SCR_W; X++) { int ov = ov_pixel(X, yy); if (ov) row[X] = ov == 1 ? ci : gi; }
+        for (int yy = Y; yy < ye; yy++) {
+            const uint8_t *src = s_vlcd + (yy * VL / SCR_H) * VL;
+            for (int x = 0; x < SCR_W; x++) {
+                uint16_t c = pal[src[x * VL / SCR_W]];
+                *o++ = (uint16_t)((c >> 8) | (c << 8));
             }
         }
-        esp_lv_adapter_dummy_draw_blit(s_disp, 0, Y, SCR_W, Y + 12, s_strip, true);
+        esp_lv_adapter_dummy_draw_blit(s_disp, 0, Y, SCR_W, ye, s_strip, true);
     }
 }
-
 static void panel_fill_black(int x0, int y0, int x1, int y1)   /* [x0,x1) x [y0,y1), even coordinates */
 {
     int w = x1 - x0, rows = STRIP_BYTES / (w * 2);
@@ -943,8 +914,10 @@ static void bat_icon(uint8_t *px, int stride, int pct, uint8_t o, uint8_t mono, 
 #undef P
 }
 
-static void battery_draw(void)                    /* in game, from the display task */
+static void battery_draw(void)  /* in game, from the display task */
+
 {
+return;
     if (s_bat_pct == -2 || !s_battery_on || s_size_q != 12) return;
     static uint8_t px[BAT_VH][BAT_VW];
     memset(px, 0, sizeof px);
@@ -1072,6 +1045,7 @@ extern esp_lcd_panel_io_handle_t bsp_display_get_io(void);
 #define GCLK_VH 8
 static void game_clock_draw(void)
 {
+return;
     if (s_size_q != 12) return;                    /* bigger sizes: no border */
     int m = s_game_clock ? clock_minute() : -1;
     vlcd_rect(0, 0, GCLK_VW, GCLK_VH, 0);         /* s_vlcd is free while a game runs: use its corner */
@@ -1160,6 +1134,7 @@ static volatile bool s_care_redraw;                /* EZCARE cured the pet: a sh
 
 static void bars_draw(void)                        /* display task */
 {
+return;
     if (!s_bars_on || !s_bar_game || s_size_q != 12) return;
     const bool ps = s_bar_game == 2, idl = s_bar_game == 3, u4 = s_bar_game == 4;
     const uint16_t (*icons)[16][16] = (ps || u4) ? FOOD_BALL : FOOD_BOWL;   /* rice balls: P's, 4U; rice bowls: Plus Color, iD L */
@@ -1367,6 +1342,7 @@ static void bezel_rect(int x0, int y0, int x1, int y1)    /* render [x0,x1)x[y0,
 
 static void bezel_draw(void)
 {
+return; 
     if (s_size_q != 12) return;                    /* bigger sizes: black around the game */
     if (!s_bezel_col) return;
     const int ge = GAME_Y + GRAM_H * GAME_SCALE;   /* 432 */
@@ -1383,7 +1359,7 @@ static void bezel_draw(void)
 #define PANEL_WAKE_MS 80
 static bool s_panel_asleep;
 static int64_t s_panel_t;                          /* when it went to sleep / was told to wake */
-static void panel_cmd(uint8_t c) { esp_lcd_panel_io_tx_param(bsp_display_get_io(), (int)((0x02u << 24) | ((uint32_t)c << 8)), NULL, 0); }
+static void panel_cmd(uint8_t c) { (void)c; return; }
 static void panel_sleep(void)
 {
     if (s_panel_asleep) return;
@@ -1900,21 +1876,23 @@ static void tone_reset(void)
 }
 
 static bool s_awake_released;                     /* low_power released the no-light-sleep lock */
+static int s_saved_bl = 100;
 static void low_power(bool on)                    /* the pet fell asleep (game LCD off) / woke up */
 {
     if (on == s_pet_asleep) return;
     if (on) {
+        int cur = bsp_display_brightness_get();
+        if (cur > 0) s_saved_bl = cur;
+        bsp_display_brightness_set(0);
         esp_lv_adapter_pause(200);                /* also stops LVGL's 1 ms tick timer */
         s_nap_n = 0; s_nap_ms = 0;
         s_pet_asleep = true;
-        /* on USB power the chip stays out of light sleep: otherwise the USB link (and the log) drops (2026-11-22) */
-        s_awake_released = !battery_usb_power();
-        if (s_pm_awake && s_awake_released) esp_pm_lock_release(s_pm_awake);
+        s_awake_released = false;
     } else {
-        if (s_pm_awake && s_awake_released) esp_pm_lock_acquire(s_pm_awake);
         s_awake_released = false;
         s_pet_asleep = false;
         esp_lv_adapter_resume();
+        bsp_display_brightness_set(s_saved_bl > 0 ? s_saved_bl : 100);
         ESP_LOGI(TAG, "Woke up: the emulator napped %lu times, %lu ms in total", (unsigned long)s_nap_n, (unsigned long)s_nap_ms);
     }
 }
@@ -1922,21 +1900,66 @@ static void low_power(bool on)                    /* the pet fell asleep (game L
 /* Power saving (2026-11-18): the speaker amplifier and the ES8311 codec are switched off after 1.5 s of
  * silence (esp_codec_dev_close: PA pin off, codec suspended, I2S stopped) and on again for the next sound
  * (~10 ms, well inside the 50 ms audio latency). */
-#define AUDIO_OFF_AFTER_MS 10000                 /* in games; in the menus the speaker stays on */
-static bool s_audio_open = true;                  /* opened at boot */
-#define AUDIO_WAKE_MS 150                         /* codec + amplifier need this long before sound comes out (60 cut the start) */
-static int64_t s_audio_on_at;                     /* when it was last switched on */
+#define BUZZER_GPIO 5
+static bool s_audio_open = true;
+static bool s_buz_inited = false;
+static uint32_t s_buz_hz = 0;
+static int s_buz_vol = -1;
+
+static void buzzer_init(void)
+{
+    if (s_buz_inited) return;
+    const ledc_timer_config_t tcfg = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = LEDC_TIMER_11_BIT,
+        .timer_num = LEDC_TIMER_0,
+        .freq_hz = 1000,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    ledc_timer_config(&tcfg);
+    const ledc_channel_config_t ccfg = {
+        .gpio_num = BUZZER_GPIO,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_0,
+        .intr_type = LEDC_INTR_DISABLE,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = 0,
+        .hpoint = 0,
+    };
+    ledc_channel_config(&ccfg);
+    s_buz_inited = true;
+}
+
+static void buzzer_set(uint32_t hz)
+{
+    if (!s_buz_inited) buzzer_init();
+    int vol = s_sound;
+    if (vol > 100) vol = 100;
+    if (hz <= 40 || hz >= 8000 || vol <= 0) {
+        if (s_buz_hz != 0 || s_buz_vol != 0) {
+            ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0);
+            ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+            s_buz_hz = 0;
+            s_buz_vol = 0;
+        }
+        return;
+    }
+    if (hz != s_buz_hz) {
+        ledc_set_freq(LEDC_LOW_SPEED_MODE, LEDC_TIMER_0, hz);
+        s_buz_hz = hz;
+    }
+    if (vol != s_buz_vol) {
+        uint32_t duty = (uint32_t)(1024 * vol / 100);
+        if (duty < 16) duty = 16;
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty);
+        ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+        s_buz_vol = vol;
+    }
+}
+
 static void audio_power(bool on)
 {
-    if (!s_spk_dev || on == s_audio_open) return;
-    if (on) {
-        esp_codec_dev_sample_info_t fs = { .sample_rate = AUDIO_RATE, .channel = 1, .bits_per_sample = 16 };
-        esp_codec_dev_open(s_spk_dev, &fs);
-        esp_codec_dev_set_out_vol(s_spk_dev, CODEC_VOLUME);
-        s_audio_on_at = esp_timer_get_time();
-    } else {
-        esp_codec_dev_close(s_spk_dev);
-    }
+    if (!on) buzzer_set(0);
     s_audio_open = on;
 }
 
@@ -1965,158 +1988,59 @@ static int piezo_harmonics(float hz, int rate, float *amp, int *kk, int max)
 }
 static void audio_task(void *arg)
 {
-    int16_t *pcm = malloc(AUDIO_CHUNK * sizeof(int16_t));
-    uint64_t aclk = 0;          /* audio's position on the guest clock (ns) */
+    (void)arg;
+    buzzer_init();
+    uint64_t aclk = 0;
     bool started = false;
-    uint32_t hz = 0;            /* tone being played */
-    uint32_t phase = 0;         /* square wave phase, 16.16 fixed point of half periods */
-    int64_t last_sound = esp_timer_get_time();   /* when a sample was last not silent */
+    uint32_t hz = 0;
 
     while (1) {
         uint32_t ghz = s_game_hz;
-        if (s_chime_req && s_spk_dev && (!s_emu_running || s_vlcd_direct)) {   /* menus, also the quick menu */
-            /* The real device's select chime (measured from a Plus Color): C6, E6, G6, ~30 ms each. */
+        if (s_chime_req && (!s_emu_running || s_vlcd_direct)) {
             s_chime_req = false;
-            if (!s_audio_open) { audio_power(true); vTaskDelay(pdMS_TO_TICKS(AUDIO_WAKE_MS)); }   /* only from the quick menu now */
-            last_sound = esp_timer_get_time();
             static const uint16_t notes[3] = { 1046, 1318, 1568 };
-            const int per_note = AUDIO_RATE * 30 / 1000, tail = AUDIO_RATE * 40 / 1000;
-            int amp = BUZZER_AMPLITUDE * s_sound / 100, n = 0;
-            uint32_t ph = 0;
-            (void)ph; (void)n;
-            /* (2026-12-03, owner: less buzz) the square wave's odd harmonics only up to ~7 kHz (band-limited). Calculated once
-             * into a buffer first: calculating while playing (double sin, no FPU for doubles) starved the speaker -> wobble */
-            static int16_t *chime; static int chime_n, chime_amp = -1;
-            if (!chime) chime = heap_caps_malloc((size_t)(per_note * 3 + tail) * 2, MALLOC_CAP_SPIRAM);
-            if (chime && chime_amp != amp) {
-                int m = 0;
-                for (int k = 0; k < 3; k++)
-                    for (int i = 0; i < per_note; i++) {
-                        float t = (float)i / AUDIO_RATE, v = 0;
-                        for (int h = 1; h * notes[k] < 7000; h += 2) v += sinf(2.0f * (float)M_PI * h * notes[k] * t) / h;
-                        chime[m++] = (int16_t)(v * 1.27324f * amp * 0.85f);
-                    }
-                for (int i = 0; i < tail; i++) chime[m++] = 0;
-                chime_n = m; chime_amp = amp;
+            for (int k = 0; k < 3; k++) {
+                buzzer_set(notes[k]);
+                vTaskDelay(pdMS_TO_TICKS(30));
             }
-            if (chime) for (int o = 0; o < chime_n; o += AUDIO_CHUNK) esp_codec_dev_write(s_spk_dev, chime + o, (chime_n - o < AUDIO_CHUNK ? chime_n - o : AUDIO_CHUNK) * 2);
+            buzzer_set(0);
             continue;
         }
-        if (!s_spk_dev || !s_emu_running || !ghz) {
-            started = false; hz = 0;
-            if (!s_audio_open) audio_power(true);         /* menus: speaker stays on, so menu beeps are never cut */
+        if (!s_emu_running || !ghz || s_vlcd_direct) {
+            started = false;
+            hz = 0;
+            audio_power(false);
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
-        uint64_t emu = read_cycles();                                   /* guest ns */
-        uint64_t lat = (uint64_t)(s_t18 ? AUDIO_LATENCY_T18_MS : AUDIO_LATENCY_MS) * 1000000ULL;
-        uint64_t chunk = (uint64_t)AUDIO_CHUNK * 1000000000ULL / AUDIO_RATE;   /* guest ns per chunk at real speed */
-        if (emu < lat) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
-        uint64_t target = emu - lat;
-        if (!started || target > aclk + 62 * chunk) { aclk = target > chunk ? target - chunk : 0; started = true; s_t18_grp_end = 0; }
-
-        /* How much guest time this chunk covers: normally one chunk; less if the emulator is behind
-         * (sound slows down with it), a little more if we are lagging (catch up gently). */
-        uint64_t avail = target > aclk ? target - aclk : 0;
-        uint64_t adv = avail < chunk ? avail : (avail > 2 * chunk ? chunk + chunk / 4 : chunk);
-        if (s_t18) {
-            /* 2026-12-03 (owner: Meets/On sounds sometimes stretched, sometimes too fast): tones always play at real
-             * speed for their real length. Behind: wait (silence) rather than run ahead of the emulator; lagging:
-             * catch up only by skipping silence (never inside a tone, never past a queued sound). */
-            adv = avail < chunk ? avail : chunk;
-            bool ingroup = hz != 0 || aclk < s_t18_grp_end + T18_GROUP_GAP_NS;
-            if (avail > 2 * chunk && !ingroup) {
-                /* (2026-12-03 v2: only a silence longer than 100 ms - melodies have ~7 ms gaps between notes, skipping
-                 * them ran the notes together; the time is made up in the pause after the melody) */
-                uint64_t to = target - chunk, gap = 100000000ULL;          /* skip the silence up to here ... */
-                bool ok = true;
-                if (s_tone_tail != s_tone_head) {
-                    uint64_t ne = s_tone_q[s_tone_tail & (TONE_Q - 1)].ns;   /* ... but not past the next sound */
-                    if (ne < aclk + gap) ok = false;
-                    else if (ne - gap / 2 < to) to = ne - gap / 2;
-                }
-                if (ok && to > aclk) aclk = to;
-                avail = target > aclk ? target - aclk : 0;
-                adv = avail < chunk ? avail : chunk;
-            }
-            /* (v3) a sound that has started plays on at real speed up to what the emulator has done (its end is known:
-             * see T18_NOTE_LOOK_MS), not only up to the buffer's target */
-            /* (v4, 2026-12-03: the 8 ms gaps between notes waited for the buffer target too -> broken-up, drawn-out
-             * melodies) the whole group - notes and the short gaps between them - plays straight through */
-            if (ingroup) { uint64_t av2 = emu > aclk ? emu - aclk : 0; adv = av2 < chunk ? av2 : chunk; }
-        }
-
-        if (!s_audio_open && s_pet_asleep && s_tone_tail == s_tone_head) {   /* asleep and silent: nap */
-            aclk = target;
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));   /* tone_hook wakes us for a sound */
+        uint64_t emu = read_cycles();
+        uint64_t lat = (uint64_t)AUDIO_LATENCY_MS * 1000000ULL;
+        if (emu < lat) {
+            buzzer_set(0);
+            vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
-        if (!s_audio_open && s_tone_tail != s_tone_head) {   /* a sound is coming: wake the speaker now */
-            audio_power(true);
-            last_sound = esp_timer_get_time();
-            /* the queued sound plays AUDIO_LATENCY_MS after it happened; hold it back a little more if
-             * that is not enough for the speaker to wake */
-            uint64_t back = (uint64_t)(AUDIO_WAKE_MS - AUDIO_LATENCY_MS + 20) * 1000000ULL;
-            aclk = aclk > back ? aclk - back : 0;
+        uint64_t target = emu - lat;
+        if (!started || target > aclk + 500000000ULL) {
+            aclk = target;
+            started = true;
         }
-        if (s_t18 && s_tone_tail != s_tone_head && !(hz != 0 || aclk < s_t18_grp_end + T18_GROUP_GAP_NS)) {
-            /* 2026-12-03 v3 (owner: the room-switch sound still stretched): a sound starts only once the emulator has run
-             * T18_NOTE_LOOK past its start, so its end is already known and it plays for exactly its real length. Behind:
-             * the sound waits (silence before it) instead of being held on while the emulator catches up. */
-            uint64_t ne = s_tone_q[s_tone_tail & (TONE_Q - 1)].ns;
-            if (ne < aclk + adv && emu < ne + T18_NOTE_LOOK_MS * 1000000ULL) {
-                static int16_t zeros[AUDIO_CHUNK];
-                if (s_audio_open) esp_codec_dev_write(s_spk_dev, zeros, sizeof zeros); else vTaskDelay(pdMS_TO_TICKS(8));
-                s_t18_note_waits++;
-                continue;
-            }
+        if (s_pet_asleep && s_tone_tail == s_tone_head && hz == 0) {
+            aclk = target;
+            buzzer_set(0);
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+            continue;
         }
-        uint32_t inc = 0;
-        bool loud = false;
-        /* Meets / On (2026-12-03): the real piezo buzzer's sound (piezo_set: harmonics weighted like the owner's recording of
-         * a real Tamagotchi On; the same notes and timing as the plain square wave) */
-        static uint32_t pz_hz, pz_n, pz_inc[8], pz_ph[8]; static int32_t pz_amp[8];
-        static int16_t *pz_sin;                                            /* 1024 entries (PSRAM) */
-        if (!pz_sin && (pz_sin = heap_caps_malloc(1024 * 2, MALLOC_CAP_SPIRAM)))
-            for (int k = 0; k < 1024; k++) pz_sin[k] = (int16_t)(32767.0 * sin(2.0 * M_PI * k / 1024.0));
-        for (int i = 0; i < AUDIO_CHUNK; i++) {
-            uint64_t c = aclk + adv * (uint64_t)i / AUDIO_CHUNK;
-            while (s_tone_tail != s_tone_head) {
-                ToneEvt *ev = &s_tone_q[s_tone_tail & (TONE_Q - 1)];
-                if (ev->ns > c) break;
-                hz = ev->hz;
-                s_tone_tail++;
-            }
-            if (hz > 40 && hz < 8000 && s_t18 && pz_sin) {
-                if (hz != pz_hz) {                                          /* a new tone: its harmonics */
-                    float a[8]; int kk[8];
-                    pz_n = (uint32_t)piezo_harmonics((float)hz, AUDIO_RATE, a, kk, 8); pz_hz = hz;
-                    /* (2026-12-03: +8 dB - the buzzer shape keeps much less energy than the old square wave, the owner found it too
-                     * quiet; a tone whose peak would pass 3.2x the square's level is scaled down as a whole, never clipped) */
-                    float pk = 0; for (uint32_t h = 0; h < pz_n; h++) pk += a[h];
-                    float g = 2.5f; if (pk * g > 3.2f) g = 3.2f / pk;
-                    for (uint32_t h = 0; h < pz_n; h++) { pz_amp[h] = (int32_t)(a[h] * g * 65536.0f); pz_inc[h] = (uint32_t)((uint64_t)hz * (uint64_t)kk[h] * 4294967296ULL / AUDIO_RATE); }
-                }
-                int32_t v = 0;
-                for (uint32_t h = 0; h < pz_n; h++) { pz_ph[h] += pz_inc[h]; v += (int32_t)(((int64_t)pz_amp[h] * pz_sin[pz_ph[h] >> 22]) >> 16); }   /* (64-bit: a loud single tone overflowed 32 bits) */
-                int amp = BUZZER_AMPLITUDE * s_sound / 100;
-                int32_t o = (int32_t)((int64_t)v * amp / 32767);
-                pcm[i] = (int16_t)(o > 32767 ? 32767 : o < -32767 ? -32767 : o); if (amp) loud = true;
-            } else if (hz > 40 && hz < 8000) {
-                inc = (uint32_t)(((uint64_t)hz * 2 << 16) / AUDIO_RATE);   /* half periods per sample, 16.16 */
-                phase += inc;
-                { int amp = BUZZER_AMPLITUDE * s_sound / 100; pcm[i] = (int16_t)(((phase >> 16) & 1) ? amp : -amp); if (amp) loud = true; }
-            } else {
-                pcm[i] = 0;
-            }
+        while (s_tone_tail != s_tone_head) {
+            ToneEvt *ev = &s_tone_q[s_tone_tail & (TONE_Q - 1)];
+            if (ev->ns > target) break;
+            hz = ev->hz;
+            s_tone_tail++;
         }
-        aclk += adv;
-        if (s_t18 && hz != 0) s_t18_grp_end = aclk;
-        int64_t tnow = esp_timer_get_time();
-        if (loud) { last_sound = tnow; audio_power(true); }
-        if (s_audio_open && tnow - last_sound > AUDIO_OFF_AFTER_MS * 1000LL) audio_power(false);
-        if (s_audio_open) esp_codec_dev_write(s_spk_dev, pcm, AUDIO_CHUNK * sizeof(int16_t));   /* paces this loop */
-        else vTaskDelay(pdMS_TO_TICKS(AUDIO_CHUNK * 1000 / AUDIO_RATE));                       /* silent: same pace */
+        aclk = target;
+        buzzer_set(hz);
+        TickType_t d = pdMS_TO_TICKS(2);
+        vTaskDelay(d ? d : 1);
     }
 }
 
@@ -6553,9 +6477,7 @@ static void net_ui_end(void)
 static lv_indev_t *s_touch;
 static void touch_enable(bool on)
 {
-#if CONFIG_TAMANEST_BOARD_LCD154
-    (void)on; return;                              /* (1.54: touch chip stays in reset, keys only) */
-#endif
+    (void)on; return;
     if (on) { gpio_set_level(BSP_LCD_TOUCH_RST, 1); vTaskDelay(pdMS_TO_TICKS(120)); }   /* chip starts up */
     bsp_display_lock(-1);
     s_touch = bsp_display_get_input_dev();
@@ -8304,8 +8226,8 @@ void app_main(void)
         lv_indev_t *indev = bsp_display_get_input_dev();
         if (indev) lv_indev_enable(indev, false);
         bsp_display_unlock();
-        gpio_set_direction(BSP_LCD_TOUCH_RST, GPIO_MODE_OUTPUT);
-        gpio_set_level(BSP_LCD_TOUCH_RST, 0);
+       // gpio_set_direction(BSP_LCD_TOUCH_RST, GPIO_MODE_OUTPUT);
+        // gpio_set_level(BSP_LCD_TOUCH_RST, 0);
         ESP_LOGI(TAG, "Touch controller off (held in reset)");
     }
     {   /* power saving: chips we never use. ES7210 microphone ADC (I2C 0x40): the codec driver's own stop
@@ -8385,9 +8307,9 @@ void app_main(void)
         esp_codec_dev_sample_info_t fs = { .sample_rate = AUDIO_RATE, .channel = 1, .bits_per_sample = 16 };
         esp_codec_dev_open(s_spk_dev, &fs);
         esp_codec_dev_set_out_vol(s_spk_dev, CODEC_VOLUME);
-        xTaskCreatePinnedToCore(audio_task, "audio_task", 4096, NULL, 7, &s_audio_task_h, 0);   /* 7 (was 3): above the display (4) and ui (5) tasks - big screen changes starved it and the sound stuttered (2026-11-23) */
+       
     }
-
+xTaskCreatePinnedToCore(audio_task, "audio_task", 4096, NULL, 7, &s_audio_task_h, 0);
     s_gram = heap_caps_calloc(GRAM_W * GRAM_H, sizeof(uint16_t), MALLOC_CAP_SPIRAM);
     s_ovl_pool = heap_caps_calloc(OVL_SLOTS, OVL_SIZE, MALLOC_CAP_SPIRAM);
     rs_open();                                     /* map the ROM store now (logs its size, or why not) */

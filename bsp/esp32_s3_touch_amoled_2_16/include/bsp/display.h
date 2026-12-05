@@ -16,8 +16,8 @@
 /* LCD display color space */
 #define BSP_LCD_COLOR_SPACE         (LCD_RGB_ELEMENT_ORDER_RGB)
 /* LCD display definition */
-#define BSP_LCD_H_RES              (480)
-#define BSP_LCD_V_RES              (480)
+#define BSP_LCD_H_RES              (240)
+#define BSP_LCD_V_RES              (240)
 
 #ifdef __cplusplus
 extern "C" {
