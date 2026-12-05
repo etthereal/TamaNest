@@ -289,13 +289,26 @@ esp_err_t bsp_display_brightness_set(int brightness_percent)
 
     if (BSP_LCD_BACKLIGHT != GPIO_NUM_NC)
     {
-        if (!s_bl_inited)
+        if (brightness_percent == 0)
         {
-            bsp_display_brightness_init();
+            if (s_bl_inited)
+            {
+                ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, 0);
+            }
+            gpio_hold_en(BSP_LCD_BACKLIGHT);
+            gpio_deep_sleep_hold_en();
         }
-        uint32_t duty = (uint32_t)((brightness_percent * 1023) / 100);
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, duty);
-        ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
+        else
+        {
+            gpio_hold_dis(BSP_LCD_BACKLIGHT);
+            if (!s_bl_inited)
+            {
+                bsp_display_brightness_init();
+            }
+            uint32_t duty = (uint32_t)((brightness_percent * 1023) / 100);
+            ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, duty);
+            ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
+        }
     }
     brightness = (uint8_t)(brightness_percent * 255 / 100);
     return ESP_OK;
