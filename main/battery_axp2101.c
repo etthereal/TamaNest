@@ -1,6 +1,8 @@
 /* Battery level: X-Powers AXP2101 power chip on the shared I2C bus (address 0x34). Its built-in fuel
  * gauge gives the charge in percent (register 0xA4). Register numbers from XPowersLib (Waveshare example). */
 #include "battery_axp2101.h"
+#include "sdkconfig.h"
+#if !CONFIG_TAMANEST_BOARD_LCD154
 #include "bsp/esp-bsp.h"
 #include "driver/i2c_master.h"
 
@@ -73,3 +75,4 @@ void battery_power_off(void)
     if (!s_dev) { int p; bool c; battery_read(&p, &c); }
     if (s_dev) set_bit(0x10, 0);
 }
+#endif

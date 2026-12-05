@@ -1,3 +1,57 @@
+# TamaNest 1.1.1
+
+## Fixes
+
+- After playing a Tamagotchi On or Meets game, Plus Color, Hexagontchi, iD and iD Lovely Melody could no longer be
+  started ("CANNOT LOAD ROM") until TamaNest was restarted. Those ROMs now load in small pieces, and the On / Meets
+  emulator gives back all of its memory when you leave the game.
+
+<br>
+
+Update from the device (SETTINGS > UPDATE > CHECK ONLINE), from the SD card, or with the installer page.
+
+# TamaNest 1.1.0
+
+## New
+
+- **Tamagotchi On and Meets.** TamaNest now plays the On (tested with the Magic, Fairy and Wondergarden
+  versions) and should play the Meets (same firmware, not tested yet). Put the ROM in `roms/` as usual. A new
+  emulator core makes it run at full speed on the device, with the On's own sounds and screen.
+- **MyMeets over Bluetooth** (On / Meets): when the game asks you to connect to the app, TamaNest shows up as the toy
+  and MyMeets (or MixingMeets) can send Gotchi Points, items and more, just like the real toy. Bluetooth is only on
+  while the game is in its app mode.
+- **FAST MENUS** (On / Meets, quick menu > EXTRAS, on by default): lists in the On's menus scroll faster than on the
+  real toy. Gameplay, sounds and the clock are not sped up.
+- **Power saving for the On and Meets**: while the game's screen is off the device naps between short bursts of game
+  time, like it already does for the colour toys.
+- TamaEmu and Paramix exports (`.sav` ROM images) work in `roms/` as they are, no renaming needed.
+- Tamagotchi 4U: the happiness gauge beside the game now uses the 4U's own colours.
+
+## Fixes
+
+- Wi-Fi could fail to start ("Wi-Fi would not start") when setting the time from the internet.
+- CHECK ONLINE no longer restarts TamaNest after finding that it is already up to date.
+- Sound now plays at a higher sample rate on every toy (a little crisper).
+
+## Known issues (On / Meets)
+
+- After receiving an item through MyMeets the game pauses on the gift screen for around 15-20 seconds while it
+  saves the item.
+- No custom status bars, DLC or EZTOOLS for the On and Meets yet.
+- Battery life while playing the On is shorter than with the colour toys.
+
+## Thanks
+
+Thanks to **Rurounik** for the MyMeets Bluetooth design, the button queue idea and several Meets/On speed-up ideas,
+from their port of TamaNest to the Waveshare ESP32-S3-Touch-LCD-1.54. The On / Meets core is based on the T18 core of
+Paramix Studio by mameise.
+
+<br>
+
+Update from the device (SETTINGS > UPDATE > CHECK ONLINE), from the SD card, or with the installer page.
+
+---
+
 # TamaNest 1.0.3
 
 - Fixed: Tamagotchi 4U could get stuck in the evening - a green block where the pet should be, a long tone, and

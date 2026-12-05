@@ -216,6 +216,14 @@ customElements.whenDefined("ewt-page-message").then(() => {
     this._tnText.textContent = this.label || "";
     /* "Installation complete!" reads as the window's title, in the pixel font; error texts stay plain */
     this._tnText.style.cssText = this.icon === "\u{1F389}" ? "font: 1rem/1.6 var(--pixel, monospace);" : "";
+    if (this.icon !== "\u{1F389}") {   /* error screens: where to get help */
+      if (!this._tnHelp) {
+        this._tnHelp = document.createElement("div");
+        this._tnHelp.style.cssText = "margin-top: 12px;";
+        this._tnHelp.innerHTML = 'Need help? Ask on the <a href="https://discord.gg/X9EURyrZmZ" target="_blank" rel="noopener">TamaNest Discord</a>.';
+      }
+      return [this._tnImg, this._tnText, this._tnHelp];
+    }
     return [this._tnImg, this._tnText];
   };
 });
@@ -243,6 +251,7 @@ customElements.whenDefined("ewt-no-port-picked-dialog").then(() => {
             <code style="display: block; margin: 0.5em 0;">sudo usermod -a -G dialout YourUserName</code>
             then log out and back in.</li>` : ""}
         </ol>
+        <div style="margin-top: 12px;">Still stuck? Ask on the <a href="https://discord.gg/X9EURyrZmZ" target="_blank" rel="noopener">TamaNest Discord</a>.</div>
       </div>
       <div slot="actions"></div>`;
     const act = d.querySelector('[slot="actions"]');

@@ -2,12 +2,22 @@
 # CMakeLists in this exact order for cmake to work correctly
 cmake_minimum_required(VERSION 3.5)
 
-set(PROJECT_VER "1.0.3")   # TamaNest version (shown in SETTINGS > UPDATE; updates compare it)
+set(PROJECT_VER "1.1.1")   # TamaNest version (shown in SETTINGS > UPDATE; updates compare it)
 # Test builds without editing this file: idf.py -B build-dev -DTAMANEST_VER=0.9.9 ... (see RELEASE.md)
 if(DEFINED TAMANEST_VER)
     set(PROJECT_VER "${TAMANEST_VER}")
 endif()
+# Board: the AMOLED 2.16 by default; the 1.54-inch LCD board with
+#   idf.py -B build-lcd154 -DTAMANEST_BOARD=lcd154 -DSDKCONFIG=sdkconfig.lcd154 build
+# (its own sdkconfig, made from sdkconfig.defaults + sdkconfig.defaults.lcd154; binary tamanest_lcd154.bin)
+if(TAMANEST_BOARD STREQUAL "lcd154")
+    set(SDKCONFIG_DEFAULTS "sdkconfig.defaults;sdkconfig.defaults.lcd154")
+endif()
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 
 add_compile_options(-Wno-format)
-project(tamanest)
+if(TAMANEST_BOARD STREQUAL "lcd154")
+    project(tamanest_lcd154)   # (a different project name: updates for one board are refused by the other)
+else()
+    project(tamanest)
+endif()

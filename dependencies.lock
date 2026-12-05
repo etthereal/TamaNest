@@ -389,6 +389,6 @@ direct_dependencies:
 - espressif/esp_tinyusb
 - lvgl/lvgl
 - waveshare/esp32_s3_touch_amoled_2_16
-manifest_hash: 5ad420f6235eb17d79d85c5221339fb0fd7791485ef4b17679b5906cbe7eb0dd
+manifest_hash: 28806044aadba24e77602fc8291fd7ca94ba5037ac1eb5a877a1de92582d19fa
 target: esp32s3
 version: 3.0.0

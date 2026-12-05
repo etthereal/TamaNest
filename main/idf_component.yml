@@ -3,6 +3,12 @@ dependencies:
   waveshare/esp32_s3_touch_amoled_2_16:
     version: ^2.0.1
     override_path: ../bsp/esp32_s3_touch_amoled_2_16   # TamaNest's edited copy (see bsp/README.md)
+    rules:
+      - if: "$CONFIG{TAMANEST_BOARD_LCD154} != True"
+  esp32_s3_touch_lcd_1_54:
+    path: ../bsp/esp32_s3_touch_lcd_1_54                # TamaNest's board support for the 1.54-inch LCD board
+    rules:
+      - if: "$CONFIG{TAMANEST_BOARD_LCD154} == True"
   lvgl/lvgl:
     version: 9.*
     public: true

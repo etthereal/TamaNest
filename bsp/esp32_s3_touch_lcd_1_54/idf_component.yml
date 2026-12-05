@@ -1,0 +1,16 @@
+dependencies:
+  esp_codec_dev:
+    public: true
+    version: ~1.5
+  espressif/esp_lvgl_adapter:
+    public: true
+    version: ~0.6
+  idf: '>=5.5'
+  lvgl/lvgl: '>=8,<10'
+  usb:
+    public: true
+    rules:
+    - if: idf_version >=6.0
+    version: ^1.0.0
+description: TamaNest board support for the Waveshare ESP32-S3-Touch-LCD-1.54
+version: 0.1.0

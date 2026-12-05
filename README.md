@@ -1,11 +1,15 @@
 # <img src="docs/logo.png" width="44" height="44" align="absmiddle" alt="TamaNest logo"> TamaNest
 
+[![Discord](https://img.shields.io/badge/Discord-join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/X9EURyrZmZ)
+
 A colour Tamagotchi emulator for the **Waveshare ESP32-S3-Touch-AMOLED-2.16**, built on the emulators by **maragotchi**
 ([TamaEmu](https://github.com/maragotchi/tamaemu)) and **mameise** ([Paramix Studio](https://github.com/mameise/Paramix-Studio)).
 
 TamaNest runs the original firmware dumped from toys you own, so your pet grows, plays and keeps time much like the
 real toy. It's not perfect yet. Some things still behave a bit differently, and they're listed on the
 [issues page](https://github.com/WavieGotchi/TamaNest/issues), where you can also report any issues you find.
+
+Questions, help or ideas? Join the [TamaNest Discord](https://discord.gg/X9EURyrZmZ).
 
 ## Screenshots
 
@@ -28,6 +32,8 @@ real toy. It's not perfect yet. Some things still behave a bit differently, and 
 | Tamagotchi P's | Full speed, custom status bars, EZTOOLS |
 | Tamagotchi 4U | Playable, but needs further optimisation before it is perfect; custom status bars, EZTOOLS |
 | Tamagotchi 4U+ | Playable, but needs further optimisation before it is perfect; custom status bars, EZTOOLS |
+| Tamagotchi On (Magic, Fairy, Wondergarden) | Full speed, MyMeets over Bluetooth, FAST MENUS. No custom status bars or DLC yet |
+| Tamagotchi Meets | Should work (same firmware as the On), not tested yet |
 
 English and Japanese dumps both work. Special editions are recognised automatically when they are known.
 
@@ -94,13 +100,15 @@ you prefer the buttons at the bottom).
 | **Custom status bars** | Hunger and happiness beside the game, in each toy's own style (hidden while the pet is out of its home). |
 | **Quick menu** | Hold C for 2 s while playing: brightness, sound, screen options (size, saturation, LCD look, display mode), extras (status bars, shell, battery, border clock, game speed), SAVE & QUIT, RESTART ROM. |
 | **EZTOOLS** | EZGOTCHI: edit Gotchi Points. EZCARE: fill hunger and happiness, cure sickness. |
-| **Export save** | Writes the game with your pet as a `.sav` / ROM image to `exports/`, cross compatible with TamaEmu and Paramix. |
+| **Export save** | Writes the game with your pet as a `.sav` / ROM image to `exports/`, cross compatible with TamaEmu and Paramix. Their exported `.sav` files work too: put them in `roms/` as they are (no renaming). |
+| **MyMeets (On / Meets)** | Connect the MyMeets app (or MixingMeets) over Bluetooth, like the real toy: Gotchi Points, items and more. Bluetooth is only on while the game is in its app mode. |
+| **FAST MENUS (On / Meets)** | Quick menu > EXTRAS: lists in the On's menus scroll faster than on the real toy (gameplay is not sped up). |
 | **Screenshots** | Quick menu > SCREENSHOT IN 3S: a 3-second countdown, then the game screen is saved to `screenshots/`. |
 | **DLC** | Put download files (items, food, games, destinations - also community patches, which arrive as destinations) in the game's folder in `dlc/`, then quick menu > DLC > ADD FROM SD. Works for iD, iD L, P's, 4U and 4U+. |
 | **Date and time** | Set it by hand, or once from the internet with your time zone. It is never changed automatically. |
 | **Wi-Fi transfer** | FILE TRANSFER > WI-FI TRANSFER: upload, download and delete files on the SD card from any web browser on the same Wi-Fi, no app needed. A new access code every time; it only runs while the screen is open. |
 | **USB DRIVE** | FILE TRANSFER > USB DRIVE: the SD card appears on your computer (Mac, Windows, Linux, Android with USB-OTG), no card reader needed. It can also show a card TamaNest cannot read (e.g. exFAT) so you can reformat it as FAT32. |
-| **Battery friendly** | The device sleeps while the ROM sleeps (about 0.7 % per hour); the TamaNest menus sleep after 1 minute of inactivity. |
+| **Battery friendly** | The device sleeps while the ROM sleeps (about 0.7 % per hour for the colour toys; the On and Meets sleep too, in short naps between bursts of game time); the TamaNest menus sleep after 1 minute of inactivity. |
 | **Updates** | SETTINGS > UPDATE > **CHECK ONLINE** over Wi-Fi (pick your network and type the password on the touch screen, set it up from your phone with SET UP WITH A PHONE, or put `ssid=` / `password=` lines in `wifi.txt` on the SD card - TamaNest saves them and removes the password from the file so that your network information is never left exposed); or copy `tamanest.bin` to `update/` and choose SETTINGS > UPDATE > SD CARD; or use the installer page. Wi-Fi is only on while checking or downloading. |
 | **Safe updates** | Updates must be signed by TamaNest, so a changed or unofficial file is refused. A new version that fails to start falls back to the previous one automatically. |
 
@@ -115,6 +123,7 @@ TamaNest cannot permanently damage your device: the ESP32-S3's built-in installe
   from before each session is in `saves/` as `.sav.prev`). Older copies, one per day for the last 7 days, are in
   `saves/backups/`: copy one into `saves/` and rename it to `<game>.sav` to go back to it. If a game misbehaves,
   quick menu > RESTART ROM restarts it from the game's own last save, like the toy's reset button.
+- **Still stuck?** Ask in the [TamaNest Discord](https://discord.gg/X9EURyrZmZ).
 
 ## Credits and licence
 
@@ -122,9 +131,14 @@ TamaNest by **WavieGotchi** (https://github.com/WavieGotchi). Copyright (C) 2026
 TamaNest is free software under the **GNU GPL-3.0**.
 
 - Source code: https://github.com/WavieGotchi/TamaNest
+- Community: https://discord.gg/X9EURyrZmZ
 - Emulator core: based on **TamaEmu** by maragotchi (https://github.com/maragotchi/tamaemu, GPL-3.0) and the embedded core of
   **Paramix Studio** by mameise (https://github.com/mameise/Paramix-Studio, GPL-3.0), extended
   with a generated threaded interpreter and native graphics routines.
+- Meets/On core: the T18 core of **Paramix Studio** (T18Emu) by mameise (GPL-3.0), with TamaNest's translator to
+  ESP32 code and native routines.
+- Thanks to **Rurounik** for the MyMeets Bluetooth design, the button queue idea and several Meets/On speed-up ideas
+  (from their port to the Waveshare ESP32-S3-Touch-LCD-1.54).
 - Fonts: **Press Start 2P** (CodeMan38) and **Silkscreen** (Jason Kottke), SIL Open Font License 1.1.
 - Installer: **ESP Web Tools** (Apache-2.0), and Google's **web-serial-polyfill** (Apache-2.0) for Android.
   USB drive: Espressif **esp_tinyusb**.
@@ -147,4 +161,4 @@ emulator's speed-ups were checked against the original code until they produced 
 of millions of instructions. Battery life was measured in overnight runs, updates are signed and checked, and
 the code was reviewed for safety (it never touches the parts of the chip that could break a device).
 
-If you find something that isn't right, please open an issue on GitHub.
+If you find something that isn't right, please open an issue on GitHub or tell us on [Discord](https://discord.gg/X9EURyrZmZ).

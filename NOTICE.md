@@ -23,6 +23,20 @@ Parts of TamaNest are based on the work of other people. Their copyright and lic
 - Changes for TamaNest: the generated threaded interpreter (`gen_turbo.py` -> `tc_turbo.c`), native graphics and
   drawing routines (`tc_hle.c`), timing, audio, save and flash-page handling, and the ESP32-S3 host (`main/`).
 
+## Meets/On core (`components/t18_core`)
+
+- **T18 core of Paramix Studio** (from the T18Emu app) by mameise, https://github.com/mameise/Paramix-Studio, GNU GPL
+  version 3 or later: the ARM7TDMI and GPEL3101A system emulation for the Tamagotchi Meets / On firmware.
+- Changes for TamaNest: the translator to ESP32 code (`t18xjit.c`), faster interpreter paths, native routines for
+  the firmware's polling, flash and delay loops (`t18cpu.c`), reading the ROM from TamaNest's ROM store, and the
+  ESP32-S3 host (`main/t18_game.c`, `main/t18_ble.c`).
+
+## Contributions
+
+- **Rurounik** (TamaNest contribution of 2026-12-03, GNU GPL version 3): the design of the MyMeets Bluetooth bridge
+  (a NimBLE peripheral "TMGC_meets", followed in TamaNest's own `main/t18_ble.c`), the button queue for Meets/On, the
+  radio-module delay loops and the location of the flash byte loop that TamaNest runs natively (`t18cpu.c`).
+
 ## Fonts
 
 - **Press Start 2P** by codeman38 (Cody "CodeMan38" Boisclair), SIL Open Font License 1.1 (`main/font_menu.h`, and a

@@ -64,6 +64,25 @@ int rtc_days_in_month(int year, int month)
     return d[(month - 1) % 12];
 }
 
+#if CONFIG_TAMANEST_BOARD_LCD154
+/* The 1.54-inch board has no clock chip: the ESP32's own clock (it keeps time through restarts and light sleep, not
+ * when the power goes). TamaNest asks for the time after a power loss (year before 2025 = lost). */
+#include <sys/time.h>
+#include <time.h>
+bool rtc_read(rtc_time_t *t, bool *lost)
+{
+    struct timeval tv; gettimeofday(&tv, NULL);
+    rtc_from_secs((uint32_t)tv.tv_sec, t);
+    if (lost) *lost = t->year < 2025;
+    return true;
+}
+bool rtc_write(const rtc_time_t *t)
+{
+    struct timeval tv = { .tv_sec = rtc_to_secs(t), .tv_usec = 0 };
+    settimeofday(&tv, NULL);
+    return true;
+}
+#else
 bool rtc_read(rtc_time_t *t, bool *lost)
 {
     if (!rtc_dev()) return false;
@@ -96,3 +115,4 @@ bool rtc_write(const rtc_time_t *t)
     if (i2c_master_transmit(s_dev, ctl, sizeof ctl, 100) != ESP_OK) return false;
     return i2c_master_transmit(s_dev, b, sizeof b, 100) == ESP_OK;
 }
+#endif
