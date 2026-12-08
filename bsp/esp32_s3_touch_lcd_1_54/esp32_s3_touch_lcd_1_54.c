@@ -4,8 +4,8 @@
  * structure and the audio / SD parts follow TamaNest's AMOLED 2.16 board support (bsp/esp32_s3_touch_amoled_2_16).
  *
  * The display: TamaNest draws a 480 x 480 screen. This board's ST7789 panel is 240 x 240, so the board support
- * gives LVGL (and TamaNest's direct drawing) a VIRTUAL 480 x 480 panel: every drawn area is kept in a full-size copy
- * (PSRAM) and each 2 x 2 block of it is averaged into one panel pixel, sent over SPI in small strips. */
+ * gives LVGL (and TamaNest's direct drawing) a VIRTUAL 480 x 480 panel, crops the central 384 x 384 area
+ * (removing the 48 px border on each side) and scales it to 240 x 240 over SPI in small strips. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -162,7 +162,7 @@ esp_err_t bsp_display_brightness_init(void)
     ledc_channel_config_t c = { .speed_mode = BL_MODE, .channel = BL_CH, .timer_sel = BL_TIMER, .intr_type = LEDC_INTR_DISABLE,
                                 .gpio_num = BSP_LCD_BACKLIGHT, .duty = 0, .hpoint = 0 };
     ESP_RETURN_ON_ERROR(ledc_channel_config(&c), TAG, "backlight channel");
-    return bsp_display_brightness_set(100);
+    return bsp_display_brightness_set(0);   /* dark until TamaNest's first frame (the LCD keeps its old picture through a reset) */
 }
 esp_err_t bsp_display_brightness_set(int pct)
 {
@@ -181,31 +181,32 @@ esp_err_t bsp_display_backlight_on(void) { return bsp_display_brightness_set(100
 /* ------------------------------------------------------------------------------------------------ virtual 480 x 480 panel */
 #define VW 480
 #define PW 240
+#define CROP 48                 /* px recortados en cada borde (48 -> cuadrado central de 384 x 384) */
+#define SRC (VW - 2 * CROP)
 #define STRIP_ROWS 12
 static esp_lcd_panel_handle_t s_real;         /* the ST7789 */
 static esp_lcd_panel_io_handle_t s_real_io;
 static uint16_t *s_shadow;                     /* 480 x 480, as LVGL / TamaNest send it (byte-swapped RGB565) */
 static uint16_t *s_buf[2];                     /* DMA strips for the panel */
+static uint16_t s_map[PW];                     /* tabla fisica (0..239) -> virtual (CROP..VW-CROP-1) */
 static SemaphoreHandle_t s_free;               /* strip buffers free (counting, 2) */
 static SemaphoreHandle_t s_draw_mtx;
 static volatile int s_pending;                 /* strips sent and not yet done */
 static volatile bool s_notify;                 /* the virtual draw is complete once s_pending reaches 0 */
 static esp_lcd_panel_io_color_trans_done_cb_t s_user_cb;
 static void *s_user_ctx;
+static esp_lcd_panel_io_event_data_t s_empty_ed;
 static struct esp_lcd_panel_io_t s_vio;
 static struct esp_lcd_panel_t s_vpanel;
-static bool s_flipped;
-volatile uint32_t g_vp_draws, g_vp_dones, g_vp_notifies;   /* (diagnostics, 2026-12-04) */
+static int s_rot = BSP_DISPLAY_ROTATE_270;      /* current turn (TamaNest: 270 = normal way up) */
 
 static bool IRAM_ATTR real_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *ed, void *ctx)
 {
     BaseType_t hp = pdFALSE;
     bool r = false;
-    g_vp_dones++;
     xSemaphoreGiveFromISR(s_free, &hp);
     if (__atomic_sub_fetch(&s_pending, 1, __ATOMIC_SEQ_CST) == 0 && s_notify) {
         s_notify = false;
-        g_vp_notifies++;
         if (s_user_cb) r = s_user_cb(&s_vio, ed, s_user_ctx);
     }
     return r || hp == pdTRUE;
@@ -220,6 +221,36 @@ static inline uint16_t avg4(uint16_t a, uint16_t b, uint16_t c, uint16_t d)
     return __builtin_bswap16((uint16_t)((r << 11) | (g << 5) | bl));
 }
 
+static void vp_push_rect(int dx0, int dy0, int dx1, int dy1, bool notify)
+{
+    const int dw = dx1 - dx0;
+    int k = 0;
+    for (int dy = dy0; dy < dy1; dy += STRIP_ROWS) {
+        int n = dy1 - dy < STRIP_ROWS ? dy1 - dy : STRIP_ROWS;
+        xSemaphoreTake(s_free, portMAX_DELAY);
+        uint16_t *o = s_buf[k]; k ^= 1;
+        for (int r = 0; r < n; r++) {
+            int vy = s_map[dy + r];
+            int vy1 = vy + 1 < VW ? vy + 1 : vy;
+            const uint16_t *row0 = s_shadow + vy * VW;
+            const uint16_t *row1 = s_shadow + vy1 * VW;
+            uint16_t *q = o + r * dw;
+            for (int x = 0; x < dw; x++) {
+                int vx = s_map[dx0 + x];
+                int vx1 = vx + 1 < VW ? vx + 1 : vx;
+                q[x] = avg4(row0[vx], row0[vx1], row1[vx], row1[vx1]);
+            }
+        }
+        __atomic_add_fetch(&s_pending, 1, __ATOMIC_SEQ_CST);
+        if (notify && dy + n >= dy1) s_notify = true;  /* the last strip: tell LVGL when it is out */
+        if (esp_lcd_panel_draw_bitmap(s_real, dx0, dy, dx1, dy + n, o) != ESP_OK) {
+            if (notify && dy + n >= dy1) s_notify = false;
+            __atomic_sub_fetch(&s_pending, 1, __ATOMIC_SEQ_CST);
+            xSemaphoreGive(s_free);
+        }
+    }
+}
+
 static esp_err_t vp_draw(esp_lcd_panel_t *p, int x0, int y0, int x1, int y1, const void *data)
 {
     (void)p;
@@ -227,30 +258,32 @@ static esp_err_t vp_draw(esp_lcd_panel_t *p, int x0, int y0, int x1, int y1, con
     if (y0 < 0) y0 = 0;
     if (x1 > VW) x1 = VW;
     if (y1 > VW) y1 = VW;
-    if (x0 >= x1 || y0 >= y1) return ESP_OK;
+    if (x0 >= x1 || y0 >= y1) {
+        if (s_user_cb) s_user_cb(&s_vio, &s_empty_ed, s_user_ctx);
+        return ESP_OK;
+    }
     xSemaphoreTake(s_draw_mtx, portMAX_DELAY);
-    g_vp_draws++;
     const uint16_t *src = data;
     const int w = x1 - x0;
     for (int y = y0; y < y1; y++) memcpy(s_shadow + y * VW + x0, src + (y - y0) * w, (size_t)w * 2);
-    const int dx0 = x0 / 2, dx1 = (x1 + 1) / 2, dy0 = y0 / 2, dy1 = (y1 + 1) / 2, dw = dx1 - dx0;
-    int k = 0;
-    for (int dy = dy0; dy < dy1; dy += STRIP_ROWS) {
-        int n = dy1 - dy < STRIP_ROWS ? dy1 - dy : STRIP_ROWS;
-        xSemaphoreTake(s_free, portMAX_DELAY);
-        uint16_t *o = s_buf[k]; k ^= 1;
-        for (int r = 0; r < n; r++) {
-            const uint16_t *a = s_shadow + (dy + r) * 2 * VW + dx0 * 2, *b = a + VW;
-            uint16_t *q = o + r * dw;
-            for (int x = 0; x < dw; x++, a += 2, b += 2) q[x] = avg4(a[0], a[1], b[0], b[1]);   /* (averaging: the owner preferred it to taking every other pixel, 2026-12-05) */
-        }
-        __atomic_add_fetch(&s_pending, 1, __ATOMIC_SEQ_CST);
-        if (dy + n >= dy1) s_notify = true;           /* the last strip: tell LVGL when it is out */
-        if (esp_lcd_panel_draw_bitmap(s_real, dx0, dy, dx1, dy + n, o) != ESP_OK) {
-            __atomic_sub_fetch(&s_pending, 1, __ATOMIC_SEQ_CST); xSemaphoreGive(s_free);
-        }
+
+    const int lx = x0 - 1 - CROP, rx = x1 - 1 - CROP;
+    const int ly = y0 - 1 - CROP, ry = y1 - 1 - CROP;
+    int dx0 = lx <= 0 ? 0 : (lx * PW + SRC - 1) / SRC;
+    int dx1 = rx < 0 ? 0 : ((rx + 1) * PW - 1) / SRC + 1;
+    int dy0 = ly <= 0 ? 0 : (ly * PW + SRC - 1) / SRC;
+    int dy1 = ry < 0 ? 0 : ((ry + 1) * PW - 1) / SRC + 1;
+    if (dx1 > PW) dx1 = PW;
+    if (dy1 > PW) dy1 = PW;
+
+    bool sent = false;
+    if (dx0 < dx1 && dy0 < dy1) {
+        vp_push_rect(dx0, dy0, dx1, dy1, true);
+        sent = true;
     }
     xSemaphoreGive(s_draw_mtx);
+
+    if (!sent && s_user_cb) s_user_cb(&s_vio, &s_empty_ed, s_user_ctx);
     return ESP_OK;
 }
 static esp_err_t vp_reset(esp_lcd_panel_t *p) { (void)p; return ESP_OK; }
@@ -284,9 +317,23 @@ static esp_err_t vio_cbs(esp_lcd_panel_io_t *io, const esp_lcd_panel_io_callback
 }
 esp_lcd_panel_io_handle_t bsp_display_get_io(void) { return &s_vio; }
 
+/* Colour curve (owner 2026-12-06, compared on a night scene: 2.2 with Waveshare's or the chip's tables looked the
+ * same and too pale, 2.5 best): the ST7789V data-sheet gamma tables with the chip's built-in gamma 2.5 (GAMSET 0x04;
+ * power-on is 0x01 = 2.2). */
+static void curve_send(void)
+{
+    static const uint8_t DP[14] = { 0xD0, 0x00, 0x02, 0x07, 0x0B, 0x1A, 0x31, 0x54, 0x40, 0x29, 0x12, 0x12, 0x12, 0x17 };
+    static const uint8_t DN[14] = { 0xD0, 0x00, 0x02, 0x07, 0x05, 0x25, 0x2D, 0x44, 0x45, 0x1C, 0x18, 0x16, 0x1C, 0x1D };
+    const uint8_t g = 0x04;
+    esp_lcd_panel_io_tx_param(s_real_io, 0x26, &g, 1);
+    esp_lcd_panel_io_tx_param(s_real_io, 0xE0, DP, 14);
+    esp_lcd_panel_io_tx_param(s_real_io, 0xE1, DN, 14);
+}
+
 esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_handle_t *ret_panel, esp_lcd_panel_io_handle_t *ret_io)
 {
     (void)config;
+    for (int i = 0; i < PW; i++) s_map[i] = (uint16_t)(CROP + (i * SRC) / PW);
     s_shadow = heap_caps_calloc(VW * VW, 2, MALLOC_CAP_SPIRAM);
     s_buf[0] = heap_caps_malloc(PW * STRIP_ROWS * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     s_buf[1] = heap_caps_malloc(PW * STRIP_ROWS * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
@@ -309,12 +356,7 @@ esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_hand
     esp_lcd_panel_reset(s_real);
     esp_lcd_panel_init(s_real);
     esp_lcd_panel_invert_color(s_real, true);
-    /* colour curve (gamma) used by Waveshare's own ST7789 screen-module demos: stronger mid-tones than the chip's
-     * power-on curve (owner 2026-12-05: colours looked washed out) */
-    static const uint8_t GP[14] = { 0xD0, 0x04, 0x0D, 0x11, 0x13, 0x2B, 0x3F, 0x54, 0x4C, 0x18, 0x0D, 0x0B, 0x1F, 0x23 };
-    static const uint8_t GN[14] = { 0xD0, 0x04, 0x0C, 0x11, 0x13, 0x2C, 0x3F, 0x44, 0x51, 0x2F, 0x1F, 0x1F, 0x20, 0x23 };
-    esp_lcd_panel_io_tx_param(s_real_io, 0xE0, GP, sizeof GP);
-    esp_lcd_panel_io_tx_param(s_real_io, 0xE1, GN, sizeof GN);
+    curve_send();                                           /* gamma 2.5: the panel looked washed out at 2.2 */
     /* a black screen before the backlight comes on */
     memset(s_buf[0], 0, PW * STRIP_ROWS * 2);
     for (int y = 0; y < PW; y += STRIP_ROWS) {
@@ -337,34 +379,40 @@ esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_hand
     s_vpanel.disp_on_off = vp_onoff; s_vpanel.disp_sleep = vp_sleep;
     if (ret_panel) *ret_panel = &s_vpanel;
     if (ret_io) *ret_io = &s_vio;
-    ESP_LOGI(TAG, "ST7789 240x240 ready (TamaNest's 480x480 screen shown at half size)");
+    ESP_LOGI(TAG, "ST7789 240x240 ready (cropped %dx%d -> 240x240)", SRC, SRC);
     return ESP_OK;
 }
 
-/* TamaNest calls ROTATE_270 for the normal way up and ROTATE_90 for upside down (BUTTONS TOP / BOTTOM) */
+/* TamaNest calls ROTATE_270 for the normal way up (keys on top), ROTATE_90 for upside down (keys at the bottom) and
+ * ROTATE_0 / ROTATE_180 for the quarter turns (keys on the left / right side). The ST7789 turns the picture itself:
+ * MV swaps rows and columns, MX / MY mirror them. The controller has 320 rows of which the panel shows 240, so when
+ * its row order is reversed (MY) the picture needs an 80-pixel gap - in y normally, in x once rows and columns are
+ * swapped. */
 esp_err_t bsp_display_rotation_set(bsp_display_rotation_t rotation)
 {
     if (!s_real) return ESP_ERR_INVALID_STATE;
-    bool flip = rotation == BSP_DISPLAY_ROTATE_90 || rotation == BSP_DISPLAY_ROTATE_180;
-    if (flip == s_flipped) return ESP_OK;
+    if ((int)rotation == s_rot) return ESP_OK;
+    bool swap = false, mx = false, my = false;
+    switch (rotation) {
+    case BSP_DISPLAY_ROTATE_90:  mx = my = true; break;          /* half turn */
+    case BSP_DISPLAY_ROTATE_0:   swap = true; mx = true; break;  /* keys on the left */
+    case BSP_DISPLAY_ROTATE_180: swap = true; my = true; break;  /* keys on the right */
+    default: break;                                              /* normal */
+    }
     xSemaphoreTake(s_draw_mtx, portMAX_DELAY);
-    esp_lcd_panel_mirror(s_real, flip, flip);
-    esp_lcd_panel_set_gap(s_real, 0, flip ? 80 : 0);   /* the controller has 320 rows; the panel shows 240 of them */
-    s_flipped = flip;
+    esp_lcd_panel_swap_xy(s_real, swap);
+    esp_lcd_panel_mirror(s_real, mx, my);
+    esp_lcd_panel_set_gap(s_real, (my && swap) ? 80 : 0, (my && !swap) ? 80 : 0);
+    s_rot = (int)rotation;
+    vp_push_rect(0, 0, PW, PW, false);
     xSemaphoreGive(s_draw_mtx);
-    /* redraw everything the right way round from the full-size copy */
-    static uint16_t *row;
-    if (!row) row = heap_caps_malloc(VW * 2 * 2, MALLOC_CAP_SPIRAM);
-    if (row) for (int y = 0; y < VW; y += 2) { memcpy(row, s_shadow + y * VW, VW * 2 * 2); vp_draw(&s_vpanel, 0, y, VW, y + 2, row); }
-    ESP_LOGI(TAG, "Display %s", flip ? "turned 180 degrees" : "normal way up");
+    ESP_LOGI(TAG, "Display turned (rotation %d)", (int)rotation);
     return ESP_OK;
 }
 
 /* ------------------------------------------------------------------------------------------------ LVGL */
 /* touch: CST816S (I2C 0x15). Read straight from its registers (0x02: number of touches, 0x03..0x06: x and y,
- * 12 bits each), as LVGL's pointer; panel coordinates (0..239) doubled to TamaNest's 480 x 480 screen. TamaNest
- * releases the chip's reset only while its keyboard is open (BSP_LCD_TOUCH_RST) and turns the point itself when the
- * screen is upside down. */
+ * 12 bits each), as LVGL's pointer; panel coordinates (0..239) mapped to the cropped central area. */
 static lv_indev_t *s_indev;
 static i2c_master_dev_handle_t s_tp;
 static void tp_read(lv_indev_t *indev, lv_indev_data_t *data)
@@ -381,8 +429,8 @@ static void tp_read(lv_indev_t *indev, lv_indev_data_t *data)
     int x = ((b[1] & 0x0F) << 8) | b[2], y = ((b[3] & 0x0F) << 8) | b[4];
     if (x > PW - 1) x = PW - 1;
     if (y > PW - 1) y = PW - 1;
-    data->point.x = x * 2 + 1;
-    data->point.y = y * 2 + 1;
+    data->point.x = CROP + (x * SRC) / PW;
+    data->point.y = CROP + (y * SRC) / PW;
     data->state = LV_INDEV_STATE_PRESSED;
 }
 lv_indev_t *bsp_display_get_input_dev(void) { return s_indev; }
