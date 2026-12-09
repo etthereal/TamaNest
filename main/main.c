@@ -765,6 +765,7 @@ static void vlcd_panel_present(const uint16_t *pal, const uint16_t *grid);
  * bottom row are a touch darker, which gives the fine pixel grid of a real LCD. */
 static const char *s_ov_text = NULL;
 static int s_ov_x = -1, s_ov_y = 0;
+static bool s_boot_dark = false;
 static void vlcd_present(void)
 {
     /* with LCD LOOK / COLOUR on, the menu goes through the same colour tables as the games */
