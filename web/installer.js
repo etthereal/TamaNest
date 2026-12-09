@@ -113,11 +113,38 @@ const FILTERS = [{ usbVendorId: 0x303a }];
  * normal route - there the system's own serial driver owns the port, so WebUSB could not use it anyway.
  * "?usb" in the address forces the WebUSB route (link "Try alternate USB mode" under the install button). */
 const PLAT = ((navigator.userAgentData && navigator.userAgentData.platform) || "") + " " + (navigator.platform || "");
+/* Windows, macOS and ChromeOS computers: their own serial driver always owns the board, so the WebUSB route can never
+ * claim it ("Unable to claim interface", reported 2026-12-05 by a Windows user who tried alternate USB mode). There
+ * the "?usb" switch is ignored and the link is hidden; Web Serial is the only route that works. */
+const COMPUTER = /Win|Mac|CrOS|Chrome OS/i.test(PLAT) && !/Android/i.test(navigator.userAgent);
 const ANDROID = /Android/i.test(navigator.userAgent) || /Android/i.test(PLAT) ||
                 (/Linux/i.test(PLAT) && /arm|aarch64/i.test(navigator.platform || "")) ||
-                new URLSearchParams(location.search).has("usb");
+                (!COMPUTER && new URLSearchParams(location.search).has("usb"));
+if (COMPUTER) {
+  const hide = () => document.querySelectorAll(".usbmode").forEach((e) => { e.style.display = "none"; });
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", hide); else hide();
+}
+/* If the WebUSB route still cannot take the device (another app or browser tab is using it), say what to do instead
+ * of the browser's raw "claimInterface" error (ESP Web Tools shows it as "Error setting up device: ..."). */
+function friendlyOpen(port) {
+  const open = port.open.bind(port);
+  port.open = async (o) => {
+    try { return await open(o); }
+    catch (e) {
+      if (/claimInterface|claim interface|Access denied/i.test(String(e && e.message))) {
+        const err = new Error("the device is busy. Close other apps or browser tabs that may be using it, unplug it " +
+                              "and plug it in again, then try once more. On a computer, use the normal install " +
+                              "button (without alternate USB mode).");
+        err.name = "";                             /* shown as "Error setting up device: the device is busy..." */
+        throw err;
+      }
+      throw e;
+    }
+  };
+  return port;
+}
 if (ANDROID && navigator.usb) {
-  const requestUsbPort = (opts) => usbSerial.requestPort({ ...(opts || {}), filters: FILTERS });
+  const requestUsbPort = async (opts) => friendlyOpen(await usbSerial.requestPort({ ...(opts || {}), filters: FILTERS }));
   if (navigator.serial) navigator.serial.requestPort = requestUsbPort;
   else Object.defineProperty(navigator, "serial", { value: { requestPort: requestUsbPort }, configurable: true });
 } else if (navigator.serial && navigator.serial.requestPort) {
@@ -147,6 +174,7 @@ async function armWatchdog() {                     /* ESP32-S3 registers from es
 customElements.whenDefined("ewt-install-dialog").then(() => {
   const P = customElements.get("ewt-install-dialog").prototype;
   const finished = (d) => d._installState && d._installState.state === "finished";
+  const failed = (d) => d._installState && d._installState.state === "error";
   const confirm = P._confirmInstall, init = P._initialize, noImprov = P._renderDashboardNoImprov;
   if (!confirm || !init || !noImprov) { console.warn("TamaNest: installer tweaks not applied (ESP Web Tools changed)"); return; }
   P._confirmInstall = function () {
@@ -154,7 +182,9 @@ customElements.whenDefined("ewt-install-dialog").then(() => {
     if (port && !port._tnOpen) {                   /* the flasher still opens it; only the reopen after "finished" is skipped */
       const open = port.open.bind(port), setSignals = port.setSignals.bind(port);
       port._tnOpen = true;
-      port.open = (o) => (finished(this) ? Promise.resolve() : open(o));
+      /* also no reopen after a failed install (the library reopens 100 ms after the error, while the device may be
+       * restarting - and "Back" then hung on "Connecting", 2026-12-05) */
+      port.open = (o) => (finished(this) || failed(this) ? Promise.resolve() : open(o));
       /* Restart after writing: ESP Web Tools resets the device with the RTS line while the port is still open, so
        * the device's USB connection drops under an open port - that crashed Chrome on macOS (same crash site every
        * time, 2026-11-23). Instead arm the chip's RTC watchdog (as esptool's watchdog_reset for the ESP32-S3) to
@@ -163,8 +193,12 @@ customElements.whenDefined("ewt-install-dialog").then(() => {
       port.setSignals = async (sig) => {
         const st = this._installState;
         const atEnd = st && st.state === "writing" && st.details && st.details.percentage === 100;
-        if (atEnd && wdt === 0) wdt = (await armWatchdog()) ? 1 : -1;
-        if (atEnd && wdt === 1) return;            /* skip both edges of the RTS reset */
+        /* An install that stops with an error (e.g. Cancel at the board check) also resets with RTS under the open
+         * port - same crash (2026-12-05). There: watchdog if the chip still answers, else no reset at all (the device
+         * stays in download mode until it is unplugged - harmless). */
+        const failed = st && st.state === "error";
+        if ((atEnd || failed) && wdt === 0) wdt = (await armWatchdog()) ? 1 : -1;
+        if ((atEnd && wdt === 1) || failed) return; /* skip both edges of the RTS reset */
         return setSignals(sig);
       };
     }
@@ -172,6 +206,7 @@ customElements.whenDefined("ewt-install-dialog").then(() => {
   };
   P._initialize = function (afterInstall) {
     if (afterInstall && finished(this)) { this._client = null; this._tnDone = true; return Promise.resolve(); }
+    if (!afterInstall && failed(this) && this._closeDialog) { this._closeDialog(); return Promise.resolve(); } /* "Back" */
     return init.apply(this, arguments);
   };
   P._renderDashboardNoImprov = function () {      /* "Next" after the install: a finish message instead of a menu */
@@ -245,7 +280,7 @@ customElements.whenDefined("ewt-no-port-picked-dialog").then(() => {
         <ol style="padding-left: 1.5em; margin-bottom: 0;">
           <li>Connect the device to this computer with a USB-C cable that can carry data (some cables only charge).</li>
           <li style="margin-top: 8px;">Make sure the device is switched on.</li>
-          <li style="margin-top: 8px;">Still not listed? Unplug it, hold its <b>BOOT key</b> (left key when the buttons are on top) while plugging it back in,
+          <li style="margin-top: 8px;">Still not listed? Unplug it, hold its <b>BOOT key</b> (the left key when the buttons are on top, on both boards) while plugging it back in,
             then try again.</li>
           ${linux ? `<li style="margin-top: 8px;">On Linux, your user needs to be in the <code>dialout</code> group:
             <code style="display: block; margin: 0.5em 0;">sudo usermod -a -G dialout YourUserName</code>
@@ -266,4 +301,67 @@ customElements.whenDefined("ewt-no-port-picked-dialog").then(() => {
     this._tnDlg = d;
     return d;
   };
+});
+
+/* 5. Board check (2026-12-05). Both boards have the same chip and show up the same over USB, so the page cannot tell
+ *    them apart by itself - but an installed TamaNest says which board it was made for (its project name in the app
+ *    description at image offset 0x20: "tamanest" = AMOLED 2.16, "tamanest_lcd154" = LCD 1.54). Right after ESP Web
+ *    Tools has connected (its flashId step, before anything is erased or written) both app slots are read; if only
+ *    the OTHER board's TamaNest is there, the user is asked before installing. Nothing found (a new board): no check. */
+const BOARDS = { tamanest: "AMOLED 2.16", tamanest_lcd154: "LCD 1.54" };
+let tnChosen = "";                                 /* project name of the build behind the button that was pressed */
+document.addEventListener("click", (ev) => {
+  const b = ev.target && ev.target.closest && ev.target.closest("esp-web-install-button");
+  if (b) tnChosen = /lcd154/.test(b.getAttribute("manifest") || "") ? "tamanest_lcd154" : "tamanest";
+}, true);
+class TnWrongBoard extends Error {}
+async function boardCheck(ld) {
+  if (!tnChosen || !ld.readFlash) return;
+  const found = [];
+  for (const base of [0x10000, 0x210000]) {        /* ota_0, ota_1 */
+    let d;
+    try { d = await ld.readFlash(base + 0x20, 80); } catch (e) { console.warn("TamaNest: board check skipped", e); return; }
+    if (!d || d.length < 80 || ((d[0] | d[1] << 8 | d[2] << 16 | d[3] << 24) >>> 0) !== 0xABCD5432) continue;
+    let n = "";
+    for (let i = 48; i < 80 && d[i]; i++) n += String.fromCharCode(d[i]);
+    if (BOARDS[n]) found.push(n);
+  }
+  console.log("TamaNest: installed on this device:", found.length ? found.join(", ") : "no TamaNest", "| chosen:", tnChosen);
+  if (!found.length || found.includes(tnChosen)) return;
+  const have = BOARDS[found[0]], want = BOARDS[tnChosen];
+  const ok = window.confirm(`This device has TamaNest for the ${have} board, but you chose the ${want} version.\n\n` +
+    `The wrong version will not show a picture (installing the right one fixes it).\n\n` +
+    `Press OK to install the ${want} version anyway, or Cancel to stop.`);
+  if (!ok) throw new TnWrongBoard(`Stopped: this looks like a ${have} board. Nothing was changed. ` +
+                                  `The device will restart by itself in a moment. Then close this window and use the ${have} install button.`);
+}
+{
+  let ld0;
+  Object.defineProperty(window, "esploader", {
+    configurable: true,
+    get() { return ld0; },
+    set(v) {
+      ld0 = v;
+      if (v && typeof v.flashId === "function" && !v._tnWrapped) {
+        v._tnWrapped = true;
+        const flashId = v.flashId;
+        v.flashId = async function () { const r = await flashId.apply(this, arguments); await boardCheck(this); return r; };
+      }
+    },
+  });
+}
+customElements.whenDefined("ewt-install-dialog").then(() => {
+  /* ESP Web Tools shows a fixed "Failed to initialize..." text for errors in that step; show ours instead */
+  const P = customElements.get("ewt-install-dialog").prototype;
+  let o = P, desc;
+  while (o && !(desc = Object.getOwnPropertyDescriptor(o, "_installState"))) o = Object.getPrototypeOf(o);
+  if (!desc || !desc.set) { console.warn("TamaNest: board-check message not applied (ESP Web Tools changed)"); return; }
+  Object.defineProperty(P, "_installState", {
+    configurable: true, enumerable: desc.enumerable,
+    get() { return desc.get.call(this); },
+    set(v) {
+      if (v && v.state === "error" && v.details && v.details.details instanceof TnWrongBoard) v = { ...v, message: v.details.details.message };
+      desc.set.call(this, v);
+    },
+  });
 });

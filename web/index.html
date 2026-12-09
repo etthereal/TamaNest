@@ -40,6 +40,13 @@
   esp-web-install-button button[slot="activate"]:hover { background: #2c4020; }
   .warn { font-size: 0.92rem; }
   .usbmode { font-size: 0.85rem; margin: 12px 0 0; }
+  .pick { font: 0.8rem/1.4 var(--pixel); margin: 0 0 12px; }
+  .boards { display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; }
+  .board { flex: 1 1 260px; max-width: 310px; background: var(--panel); border: 2px solid var(--ink); padding: 14px 12px 16px; }
+  .bname { font: 1rem/1.4 var(--pixel); margin: 0 0 6px; }
+  .bdesc { font-size: 0.85rem; line-height: 1.4; margin: 0 0 14px; color: #34482a; }
+  .board esp-web-install-button button[slot="activate"] { padding: 14px 18px; font-size: 0.8rem; }
+  .hint { font-size: 0.85rem; margin: 14px auto 0; max-width: 560px; }
   a { color: var(--ink); }
   footer { margin-top: 32px; padding-top: 16px; border-top: 2px solid var(--mid); text-align: center;
            font-size: 0.85rem; line-height: 1.6; color: #34482a; }
@@ -81,14 +88,32 @@
 <body>
 <main>
   <h1>TAMANEST</h1>
-  <p class="sub">Colour Tamagotchi emulator for the Waveshare ESP32-S3-Touch-AMOLED-2.16.</p>
+  <p class="sub">Colour Tamagotchi emulator for the Waveshare ESP32-S3-Touch-AMOLED-2.16 and ESP32-S3-LCD-1.54.</p>
 
   <div class="install">
-    <esp-web-install-button manifest="manifest.json?b=20261205002711">
-      <button slot="activate">INSTALL / UPDATE</button>
-      <span slot="unsupported">This browser cannot install firmware. Please use <b>Chrome</b> or <b>Edge</b> on a computer, or <b>Chrome</b> on an Android phone or tablet.</span>
-      <span slot="not-allowed">Installing needs a secure page (https).</span>
-    </esp-web-install-button>
+    <p class="pick">Choose your board:</p>
+    <div class="boards">
+      <div class="board">
+        <p class="bname">AMOLED 2.16</p>
+        <p class="bdesc">ESP32-S3-Touch-AMOLED-2.16<br>2.16" screen with rounded corners</p>
+        <esp-web-install-button manifest="manifest.json?b=20261208190416">
+          <button slot="activate">INSTALL / UPDATE</button>
+          <span slot="unsupported">This browser cannot install firmware. Please use <b>Chrome</b> or <b>Edge</b> on a computer, or <b>Chrome</b> on an Android phone or tablet.</span>
+          <span slot="not-allowed">Installing needs a secure page (https).</span>
+        </esp-web-install-button>
+      </div>
+      <div class="board">
+        <p class="bname">LCD 1.54</p>
+        <p class="bdesc">ESP32-S3-LCD-1.54<br>small square 1.54" screen</p>
+        <esp-web-install-button manifest="lcd154/manifest.json?b=20261208190441">
+          <button slot="activate">INSTALL / UPDATE</button>
+          <span slot="unsupported">This browser cannot install firmware. Please use <b>Chrome</b> or <b>Edge</b> on a computer, or <b>Chrome</b> on an Android phone or tablet.</span>
+          <span slot="not-allowed">Installing needs a secure page (https).</span>
+        </esp-web-install-button>
+      </div>
+    </div>
+    <p class="hint">Not sure? If TamaNest is already on your device, the installer checks it and warns you if you pick the wrong board.
+    A wrong pick does no harm: the screen just stays blank until you install again with the other button.</p>
     <p class="usbmode">Using a phone or tablet and your device is not in the list? <a href="?usb">Try alternate USB mode</a>.</p>
   </div>
 
@@ -96,12 +121,12 @@
   <div class="box">
     <ol>
       <li>Connect your device to this computer, or to an Android phone or tablet, with a USB-C data cable (or a USB-C adapter).</li>
-      <li>Press <b>INSTALL / UPDATE</b> and choose your device from the list (it will show as "USB JTAG/serial debug unit"; other kinds of device are not listed).</li>
+      <li>Press <b>INSTALL / UPDATE</b> under your board and choose your device from the list (it will show as "USB JTAG/serial debug unit"; other kinds of device are not listed).</li>
       <li>First install: select <b>erase</b>.</li>
       <li>Updating later: do NOT select erase - your settings, saves, and your ROMs will not be erased.</li>
       <li>Wait until it says done; your device will restart into TamaNest.</li>
     </ol>
-    <p class="warn">If your device is not in the list, hold its BOOT key (left key when the buttons are on top) while plugging it in, then try again.</p>
+    <p class="warn">If your device is not in the list, hold its BOOT key while plugging it in, then try again (the BOOT key is the left key when the buttons are on top, on both boards).</p>
   </div>
 
   <div class="band">YOUR ROMS</div>
@@ -115,7 +140,7 @@
   <div class="band">UPDATES WITHOUT THIS PAGE</div>
   <div class="box">
     <p>On your device: <b>SETTINGS &gt; UPDATE &gt; CHECK ONLINE</b> downloads and installs a new version over Wi-Fi
-    (choose your network on the device and type the password on the touch screen, or set it up from your phone).</p>
+    (choose your network on the device and type the password with the touch screen or the buttons, or set it up from your phone).</p>
     <p>Without Wi-Fi: copy <code>tamanest.bin</code> from the <a href="https://github.com/WavieGotchi/TamaNest/releases">latest release</a> to the SD card's <code>update</code> folder, then
     choose <b>SETTINGS &gt; UPDATE &gt; SD CARD</b>.</p>
   </div>

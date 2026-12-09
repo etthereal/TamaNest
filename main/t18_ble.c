@@ -23,6 +23,7 @@ static const char *TAG = "TamaNest";
 /* main.c: lend the translator's fast memory to Bluetooth when it does not start without it, and take it back */
 bool t18_bt_lend_memory(void);
 void t18_bt_unlend_memory(void);
+#define BT_NEED_FREE (44 * 1024)               /* internal RAM free before a start without lending (start took ~28 KB) */
 
 #define RX_N 1024u          /* phone -> game: up to 60 bytes per write (MyMeets sends 20-byte chunks ~15 ms apart) */
 #define RX_SZ 61u
@@ -102,6 +103,8 @@ static void adv_start(void)
     if (ble_gap_adv_set_fields(&f) != 0) return;
     struct ble_gap_adv_params p; memset(&p, 0, sizeof p);
     p.conn_mode = BLE_GAP_CONN_MODE_UND; p.disc_mode = BLE_GAP_DISC_MODE_GEN;
+    p.itvl_min = 32; p.itvl_max = 48;              /* 20-30 ms (default 30-60): the MyMeets app only searches for ~1 s,
+                                                   * Windows missed TamaNest (idea from Rurounik's design, 2026-12-07) */
     ble_gap_adv_start(s_own_addr, NULL, BLE_HS_FOREVER, &p, gap_event, NULL);
 }
 static int gap_event(struct ble_gap_event *ev, void *arg)
@@ -205,7 +208,15 @@ void t18ble_service(void)
     int64_t now = esp_timer_get_time();
     int disc = t18g_ble_discoverable();
     if (s_state == 0) {
-        if (disc && now >= s_retry_at) { s_state = 3; s_off_since = 0; if (!ctl(1)) { s_state = 0; s_retry_at = now + 2000000; } }
+        if (disc && now >= s_retry_at) {
+            /* Bluetooth needs ~30 KB of internal RAM: when that is short, borrow the translator's memory first instead
+             * of letting the start fail half-way (2026-12-07: a failed start could take TamaNest down) */
+            if (!s_lent && heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < BT_NEED_FREE && t18_bt_lend_memory()) {
+                s_lent = true;
+                ESP_LOGI(TAG, "MyMeets: internal RAM short - translator memory lent before Bluetooth starts");
+            }
+            s_state = 3; s_off_since = 0; if (!ctl(1)) { s_state = 0; s_retry_at = now + 2000000; }
+        }
         return;
     }
     if (s_state == 3) {                            /* the helper has tried */

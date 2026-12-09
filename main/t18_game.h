@@ -37,6 +37,24 @@ void t18g_set_cpu_k(int k);
  * drawing after 120 ms without one) */
 void t18g_set_draw_mode(int mode);
 
+/* the pet's data (the game's Param block; Paramix Studio's offsets: +0x05 hunger 0..6, +0x11 mood 0..30 (100 as an
+ * adult), +0x20 Tamapoints (16 bit), +0x52 stage (0 egg .. 4 adult), +0x16 flags (bit 0 sick, bit 7 toothache,
+ * bit 4 gone), +0x0C calls). -1 / nothing while not found. Emulator task (or between run calls) for writes. */
+uint32_t t18g_param_addr(void);
+int t18g_param_rd(uint32_t off, int n);
+void t18g_param_wr(uint32_t off, uint32_t v, int n);
+
+/* snapshots: the game's whole RAM (128 KB; emulator task) */
+#define T18G_RAM_BYTES 0x20000u
+void t18g_ram_copy(uint8_t *dst);
+int t18g_ram_rd(uint32_t addr);
+uint32_t t18g_home_byte(void);            /* address of the "home room on screen" byte, 0 = not found */
+int t18g_away(void);                      /* 1 = the pet is out (outing / hotel), 0 = no, -1 = unknown for this ROM */           /* one byte of the game's RAM (0xF8000000..), -1 outside */
+
+/* DLC: the game's flash, read and overwritten directly (emulator task only); t18_flash_rd is in t18soc.h */
+void t18g_flash_put(uint32_t a, const uint8_t *d, uint32_t n);
+void t18g_flash_fill(uint32_t a, uint8_t v, uint32_t n);
+
 /* clock */
 void t18g_set_time(int y, int mo, int d, int h, int mi, int s);
 bool t18g_clock_was_set(void);            /* the game set its own clock since the last call (e.g. a first start) */

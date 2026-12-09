@@ -127,6 +127,7 @@ static uint32_t nb_la[NB_LOG], nb_lv[NB_LOG]; static uint8_t nb_ls[NB_LOG];
 #define WR32(a, v) do { uint32_t _a = (a), _v = (v); uint8_t *_p = f_ramp(e, _a, 4); if (_p) { NB_WLOG(_a, _p, 4); _p[0] = (uint8_t)_v; _p[1] = (uint8_t)(_v >> 8); _p[2] = (uint8_t)(_v >> 16); _p[3] = (uint8_t)(_v >> 24); JCW(_a, 4); wcnt++; } \
                          else { SYNC_OUT(); mem_write32(e, _a, _v); SYNC_IN(); chk = 1; } } while (0)
 /* every place written during the pass holds its value from the start of the pass again */
+static uint32_t nb_bad_a;
 static int nb_neutral(Emu *e, uint32_t n)
 {
     for (uint32_t i = 0; i < n; i++) {
@@ -137,22 +138,47 @@ static int nb_neutral(Emu *e, uint32_t n)
         if (!p) return 0;
         uint32_t v = nb_ls[i] == 1 ? p[0] : nb_ls[i] == 2 ? (uint32_t)(p[0] | (p[1] << 8)) :
                      (uint32_t)(p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24));
-        if (v != nb_lv[i]) return 0;
+        if (v != nb_lv[i]) { nb_bad_a = nb_la[i]; return 0; }
     }
     return 1;
 }
-static uint32_t nb_rej[4]; static uint32_t nb_rej_k;
-#define NB_REJECTED(f) (nb_rej[0] == (f) || nb_rej[1] == (f) || nb_rej[2] == (f) || nb_rej[3] == (f))
+/* (2026-12-06 dev) why a pass was not skippable: counted for the log */
+static void nb_wadd(uint32_t *k, uint32_t *c, int n, uint32_t v)
+{
+    for (int i = 0; i < n; i++) if (k[i] == v) { c[i]++; return; }
+    int m = 0; for (int i = 1; i < n; i++) if (c[i] < c[m]) m = i;
+    k[m] = v; c[m] = 1;
+}
+#ifdef TC_DIAG
+__attribute__((noinline)) static void nb_why(uint32_t f, uint32_t n, int side, int spfl, const uint32_t *a, const uint32_t *b)
+{
+    int w;
+    if (n > NB_LOG) w = 0;
+    else if (!side) { w = 1; nb_wadd(tc_prof.nb_wa, tc_prof.nb_wac, 8, tc_side_last | 0x80000000u); }
+    else if (!spfl) w = 2;
+    else if (memcmp(a, b, 16 * sizeof *a)) { w = 3; for (int i = 0; i < 16; i++) if (a[i] != b[i]) tc_prof.nb_wreg[i]++; }
+    else { w = 4; nb_wadd(tc_prof.nb_wa, tc_prof.nb_wac, 8, nb_bad_a); }
+    tc_prof.nb_why[w]++;
+    nb_wadd(tc_prof.nb_wl, tc_prof.nb_wlc, 4, f);
+}
+#endif
+/* (2026-12-06, player report: P's catch game sometimes at 16 % speed for ~10 s) a rejected loop stayed rejected until four
+ * other loops had been rejected after it, so a waiting loop that once changed something while the ball moved was never
+ * skipped again. Rejections now expire after NB_REJ_CYC guest cycles (~1 s) and the loop is probed again. */
+#define NB_REJ_CYC 20000000ull
+static uint32_t nb_rej[4]; static uint32_t nb_rej_k; static uint64_t nb_rej_t[4];
+#define NB_REJ1(k, f) (nb_rej[k] == (f) && CYC() - nb_rej_t[k] < NB_REJ_CYC)
+#define NB_REJECTED(f) (NB_REJ1(0, f) || NB_REJ1(1, f) || NB_REJ1(2, f) || NB_REJ1(3, f))
 #define NB_JUMP(from, to) do { uint32_t _f = (from), _t = (to); \
         if (tc_idle_skip && _t <= _f && _f - _t <= 4096u) { \
             if (nb_pc == _f) { \
                 if (nb_n <= NB_LOG && nb_side == tc_side_ops && nb_sp == sp && nb_fl == fl && nb_alr == e->alr && nb_ahr == e->ahr && \
-                    !memcmp(nb_r, r, sizeof nb_r) && nb_neutral(e, nb_n)) { \
+                    !memcmp(nb_r, r, sizeof nb_r) && NBT(nb_neutral(e, nb_n))) { \
                     uint64_t _c = CYC(), _nx = e->last_tick + periph_next(e); \
                     if (_nx > ziel) _nx = ziel; \
                     if (_nx > _c) { left -= (int32_t)(_nx - _c); tc_prof.idle_cyc += _nx - _c; tc_prof.nb_skips++; tc_idle_events++; } \
                     nb_n = 0; nb_side = tc_side_ops; \
-                } else if (++nb_fail >= 3) { nb_rej[nb_rej_k++ & 3] = _f; nb_pc = 0xFFFFFFFFu; nb_on = 0; } \
+                } else if ((NB_WHY(_f, nb_n, nb_side == tc_side_ops, nb_sp == sp && nb_fl == fl && nb_alr == e->alr && nb_ahr == e->ahr, nb_r, r), ++nb_fail >= 3)) { nb_rej_t[nb_rej_k & 3] = CYC(); nb_rej[nb_rej_k++ & 3] = _f; nb_pc = 0xFFFFFFFFu; nb_on = 0; } \
                 else { nb_n = 0; nb_side = tc_side_ops; nb_sp = sp; nb_fl = fl; nb_alr = e->alr; nb_ahr = e->ahr; memcpy(nb_r, r, sizeof nb_r); } \
             } else if ((nb_pc == 0xFFFFFFFFu || CYC() - nb_t0 > 100000u) && !NB_REJECTED(_f)) { \
                 nb_pc = _f; nb_on = 1; nb_n = 0; nb_fail = 0; nb_t0 = CYC(); nb_side = tc_side_ops; \
@@ -160,24 +186,39 @@ static uint32_t nb_rej[4]; static uint32_t nb_rej_k;
         } } while (0)
 /* Plus Color draw-window loops in native code (tc_hle_draw): entered at the loop heads after a taken
  * jump. Every 16th entry stays interpreted so the get-pixel spot checks keep running. */
+/* (2026-12-06 dev) ESP cycles spent in native draw loops, resumes and busy-loop checks */
+#ifdef TC_DIAG
+#define D2T(x) do { uint32_t _h0 = esp_cpu_get_cycle_count(); x; tc_prof.d2_cyc += esp_cpu_get_cycle_count() - _h0; tc_prof.d2_n++; } while (0)
+#define HRT(x) do { uint32_t _h0 = esp_cpu_get_cycle_count(); x; tc_prof.hr_cyc += esp_cpu_get_cycle_count() - _h0; tc_prof.hr_n++; } while (0)
+static inline int nbt_f(int v, uint32_t h0) { tc_prof.nb_cyc += esp_cpu_get_cycle_count() - h0; tc_prof.nb_n++; return v; }
+#define NBT(x) ({ uint32_t _nh = esp_cpu_get_cycle_count(); int _nv = (x); nbt_f(_nv, _nh); })
+#define NB_WHY(...) nb_why(__VA_ARGS__)
+#define DG_PC(pc, h) tc_dg_pc_add((pc), (h))
+#else
+#define D2T(x) do { x; } while (0)
+#define HRT(x) do { x; } while (0)
+#define NBT(x) (x)
+#define NB_WHY(...) ((void)0)
+#define DG_PC(pc, h) ((void)0)
+#endif
 #define HLE_DRAW() do { if (tc_hle_mode == 1 && tc_hle_draw_on) { \
         if (hle_ok == 1 || hle_ok == 5) { uint32_t _l = pc + (hle_ok == 5 ? 0x176u : 0u);   /* Plus Color / Hexagontchi */ \
             if ((_l == 0x396au || _l == 0x3962u || _l == 0x39f8u) && (!tc_hle_spot_on || (++hle_draw_n & 15))) \
                 tc_hle_draw(e, hle_ok, &pc, &sp, &fl, &left); } \
         else if (hle_ok == 4 || hle_ok == 7) { uint32_t _q = pc - (hle_ok == 7 ? 0x10au : 0u);   /* 4U+ / 4U draw loops */ \
             if ((_q == 0x680u || _q == 0x7dcu || _q == 0x750u || _q == 0x8e4u || _q == 0x674u || _q == 0x7d0u || _q == 0x8c0u) && (!tc_hle_spot_on || (++hle_draw_n & 15))) \
-                tc_hle_draw2(e, hle_ok, &pc, &sp, &fl, &left); } \
+                D2T(tc_hle_draw2(e, hle_ok, &pc, &sp, &fl, &left)); } \
         else if (hle_ok >= 6) { if (hd2_head(hle_ok, pc) && (!tc_hle_spot_on || (++hle_draw_n & 15))) \
-                tc_hle_draw2(e, hle_ok, &pc, &sp, &fl, &left); }   /* iD L 15th/Spacy, iD, iD Melody (2026-11-23) */ \
+                D2T(tc_hle_draw2(e, hle_ok, &pc, &sp, &fl, &left)); }   /* iD L 15th/Spacy, iD, iD Melody (2026-11-23) */ \
         else if (hle_ok >= 2) { uint32_t _l = pc - (hle_ok == 3 ? 0x19au : 0u);   /* iD L / P's draw loops (2026-11-21) */ \
             if ((_l == 0x5ecu || _l == 0x6ecu || _l == 0x686u || _l == 0x7bau) && (!tc_hle_spot_on || (++hle_draw_n & 15))) \
-                tc_hle_draw2(e, hle_ok, &pc, &sp, &fl, &left); } } } while (0)
+                D2T(tc_hle_draw2(e, hle_ok, &pc, &sp, &fl, &left)); } } } while (0)
 #define HLE_RESUME(ran) do { if (tc_hle_mode == 1 && tc_hle_draw_on && hle_ok >= 6 && hle_ok != 7) { \
-        if (hd2_resume(hle_ok, pc)) ran = tc_hle_draw2(e, hle_ok, &pc, &sp, &fl, &left); } \
+        if (hd2_resume(hle_ok, pc)) HRT(ran = tc_hle_draw2(e, hle_ok, &pc, &sp, &fl, &left)); } \
     else if (tc_hle_mode == 1 && tc_hle_draw_on && ((hle_ok >= 2 && hle_ok <= 4) || hle_ok == 7)) { \
         uint32_t _l = pc - (hle_ok == 3 ? 0x19au : 0u); \
         if (hle_ok == 4 ? (pc == 0x694u || pc == 0x7f0u) : hle_ok == 7 ? (pc == 0x79eu || pc == 0x8fau) : (_l == 0x600u || _l == 0x700u)) \
-            ran = tc_hle_draw2(e, hle_ok, &pc, &sp, &fl, &left); } } while (0)
+            HRT(ran = tc_hle_draw2(e, hle_ok, &pc, &sp, &fl, &left)); } } while (0)
 /* A call to T: in replace mode the Plus Color pixel routine is computed natively (r4 = result, its
  * cycles charged, execution continues after the call); otherwise the call happens as usual. In verify
  * mode the native result is remembered and compared when the real routine returns (see c0misc ret). */
@@ -216,6 +257,7 @@ void IRAM_ATTR tc_turbo(Emu *e, uint64_t ziel)
     int ext_n = 0; uint32_t ext0 = 0, ext1 = 0;
     dkind = D_NONE;
     NEXT_EVT(e->cycles);
+    tc_dg_h = esp_cpu_get_cycle_count();
     uint32_t wcnt = 0, idle_pc = 0xFFFFFFFFu, idle_w = 0, idle_slow = 0, idle_sp = 0, idle_fl = 0;
     uint32_t idle_r[16]; int idle_rv = 0; uint32_t idle_alr = 0, idle_ahr = 0;
     uint32_t nb_pc = 0xFFFFFFFFu, nb_n = 0, nb_side = 0, nb_sp = 0, nb_fl = 0, nb_alr = 0, nb_ahr = 0, nb_fail = 0; uint64_t nb_t0 = 0;
@@ -242,7 +284,10 @@ L_slow:
         if (cyc - e->last_tick >= TICK) {
             SYNC_OUT();
             if ((++tc_prof.tick & 7) == 0 && tc_pc_hook) tc_pc_hook(pc);   /* profiler sample every ~2048 cycles */
-            periph_tick(e, (uint32_t)(cyc - e->last_tick));
+            {   uint32_t _h0 = esp_cpu_get_cycle_count();
+                periph_tick(e, (uint32_t)(cyc - e->last_tick));
+                tc_prof.tick_host_cyc += esp_cpu_get_cycle_count() - _h0;
+                DG_PC(pc, _h0 - tc_dg_h); tc_dg_h = esp_cpu_get_cycle_count();   }
             e->last_tick = cyc;
             SYNC_IN();
             chk = 1;

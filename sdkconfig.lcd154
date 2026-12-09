@@ -2528,7 +2528,9 @@ CONFIG_ESP_SYSTEM_PANIC_REBOOT_DELAY_SECONDS=0
 CONFIG_ESP_SYSTEM_RTC_FAST_MEM_AS_HEAP_DEPCHECK=y
 # default:
 CONFIG_ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP=y
-# CONFIG_ESP_SYSTEM_MEMPROT is not set
+CONFIG_ESP_SYSTEM_MEMPROT=y
+CONFIG_ESP_SYSTEM_MEMPROT_PMS=y
+# CONFIG_ESP_SYSTEM_MEMPROT_PMS_LOCK is not set
 # default:
 CONFIG_ESP_SYSTEM_EVENT_QUEUE_SIZE=32
 # default:
@@ -3196,8 +3198,6 @@ CONFIG_HAL_GPIO_USE_ROM_IMPL=y
 #
 # Heap memory debugging
 #
-# default:
-CONFIG_HEAP_HAS_EXEC_HEAP=y
 # default:
 CONFIG_HEAP_POISONING_DISABLED=y
 # default:
@@ -4323,6 +4323,171 @@ CONFIG_WL_SECTOR_SIZE=4096
 # end of Wear Levelling
 
 #
+# Board Support Package
+#
+# default:
+CONFIG_BSP_ERROR_CHECK=y
+
+#
+# I2C
+#
+# default:
+CONFIG_BSP_I2C_NUM=1
+# default:
+CONFIG_BSP_I2C_FAST_MODE=y
+# default:
+CONFIG_BSP_I2C_CLK_SPEED_HZ=400000
+# end of I2C
+
+#
+# SPIFFS - Virtual File System
+#
+# default:
+# CONFIG_BSP_SPIFFS_FORMAT_ON_MOUNT_FAIL is not set
+# default:
+CONFIG_BSP_SPIFFS_MOUNT_POINT="/spiffs"
+# default:
+CONFIG_BSP_SPIFFS_PARTITION_LABEL="storage"
+# default:
+CONFIG_BSP_SPIFFS_MAX_FILES=2
+# end of SPIFFS - Virtual File System
+
+#
+# uSD card - Virtual File System
+#
+# default:
+# CONFIG_BSP_SD_FORMAT_ON_MOUNT_FAIL is not set
+# default:
+CONFIG_BSP_SD_MOUNT_POINT="/sdcard"
+# end of uSD card - Virtual File System
+
+#
+# Display
+#
+# default:
+CONFIG_BSP_LCD_DPI_BUFFER_NUMS=1
+# end of Display
+
+# default:
+CONFIG_BSP_I2S_NUM=1
+# end of Board Support Package
+
+#
+# IoT Button
+#
+# default:
+CONFIG_BUTTON_PERIOD_TIME_MS=5
+# default:
+CONFIG_BUTTON_DEBOUNCE_TICKS=2
+# default:
+CONFIG_BUTTON_SHORT_PRESS_TIME_MS=180
+# default:
+CONFIG_BUTTON_LONG_PRESS_TIME_MS=1500
+# default:
+CONFIG_BUTTON_LONG_PRESS_HOLD_SERIAL_TIME_MS=20
+# default:
+CONFIG_ADC_BUTTON_MAX_CHANNEL=3
+# default:
+CONFIG_ADC_BUTTON_MAX_BUTTON_PER_CHANNEL=8
+# default:
+CONFIG_ADC_BUTTON_SAMPLE_TIMES=1
+# end of IoT Button
+
+#
+# CMake Utilities
+#
+# default:
+# CONFIG_CU_RELINKER_ENABLE is not set
+# default:
+# CONFIG_CU_DIAGNOSTICS_COLOR_NEVER is not set
+# default:
+CONFIG_CU_DIAGNOSTICS_COLOR_ALWAYS=y
+# default:
+# CONFIG_CU_DIAGNOSTICS_COLOR_AUTO is not set
+# default:
+# CONFIG_CU_GCC_LTO_ENABLE is not set
+# default:
+# CONFIG_CU_GCC_STRING_1BYTE_ALIGN is not set
+# end of CMake Utilities
+
+#
+# Audio Codec Device Configuration
+#
+# default:
+# CONFIG_CODEC_I2C_BACKWARD_COMPATIBLE is not set
+# default:
+CONFIG_CODEC_ES8311_SUPPORT=y
+# default:
+CONFIG_CODEC_ES7210_SUPPORT=y
+# default:
+CONFIG_CODEC_ES7243_SUPPORT=y
+# default:
+CONFIG_CODEC_ES7243E_SUPPORT=y
+# default:
+CONFIG_CODEC_ES8156_SUPPORT=y
+# default:
+CONFIG_CODEC_AW88298_SUPPORT=y
+# default:
+CONFIG_CODEC_ES8389_SUPPORT=y
+# default:
+CONFIG_CODEC_ES8374_SUPPORT=y
+# default:
+CONFIG_CODEC_ES8388_SUPPORT=y
+# default:
+CONFIG_CODEC_TAS5805M_SUPPORT=y
+# default:
+# CONFIG_CODEC_ZL38063_SUPPORT is not set
+# default:
+# CONFIG_CODEC_CJC8910_SUPPORT is not set
+# default:
+# CONFIG_CODEC_DUMMY_SUPPORT is not set
+# default:
+# CONFIG_CODEC_DATA_ADC_SUPPORT is not set
+# end of Audio Codec Device Configuration
+
+#
+# ESP LCD TOUCH
+#
+# default:
+CONFIG_ESP_LCD_TOUCH_MAX_POINTS=5
+# default:
+CONFIG_ESP_LCD_TOUCH_MAX_BUTTONS=1
+# end of ESP LCD TOUCH
+
+#
+# ESP LV Decoder
+#
+# end of ESP LV Decoder
+
+#
+# ESP LV Adapter
+#
+# default:
+# CONFIG_ESP_LVGL_ADAPTER_ENABLE_FS is not set
+# default:
+# CONFIG_ESP_LVGL_ADAPTER_ENABLE_DECODER is not set
+# default:
+# CONFIG_ESP_LVGL_ADAPTER_PARTIAL_AUX_IMG_CACHE is not set
+# default:
+# CONFIG_ESP_LVGL_ADAPTER_ENABLE_FREETYPE is not set
+# default:
+# CONFIG_ESP_LVGL_ADAPTER_LVGL_THREAD_STACK_IN_PSRAM is not set
+# default:
+# CONFIG_ESP_LVGL_ADAPTER_ENABLE_FPS_STATS is not set
+# default:
+# CONFIG_ESP_LVGL_ADAPTER_ENABLE_BUTTON is not set
+# default:
+# CONFIG_ESP_LVGL_ADAPTER_ENABLE_KNOB is not set
+# end of ESP LV Adapter
+
+#
+# mmap file support format
+#
+# default:
+CONFIG_MMAP_FILE_NAME_LENGTH=16
+# end of mmap file support format
+
+#
 # TinyUSB Stack
 #
 # default:
@@ -4432,6 +4597,83 @@ CONFIG_TINYUSB_NET_MODE_NONE=y
 CONFIG_TINYUSB_VENDOR_COUNT=0
 # end of Vendor Specific Interface
 # end of TinyUSB Stack
+
+#
+# IOT Knob
+#
+# default:
+CONFIG_KNOB_PERIOD_TIME_MS=3
+# default:
+CONFIG_KNOB_DEBOUNCE_TICKS=2
+# default:
+CONFIG_KNOB_HIGH_LIMIT=1000
+# default:
+CONFIG_KNOB_LOW_LIMIT=-1000
+# end of IOT Knob
+
+#
+# libpng
+#
+# default:
+CONFIG_LIBPNG_PREFER_PSRAM=y
+# end of libpng
+
+#
+# USB-OTG
+#
+# default:
+CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=256
+# default:
+CONFIG_USB_HOST_HW_BUFFER_BIAS_BALANCED=y
+# default:
+# CONFIG_USB_HOST_HW_BUFFER_BIAS_IN is not set
+# default:
+# CONFIG_USB_HOST_HW_BUFFER_BIAS_PERIODIC_OUT is not set
+
+#
+# Hub Driver Configuration
+#
+
+#
+# Root Port configuration
+#
+# default:
+CONFIG_USB_HOST_DEBOUNCE_DELAY_MS=250
+# default:
+CONFIG_USB_HOST_RESET_HOLD_MS=30
+# default:
+CONFIG_USB_HOST_RESET_RECOVERY_MS=30
+# default:
+CONFIG_USB_HOST_SET_ADDR_RECOVERY_MS=10
+# default:
+CONFIG_USB_HOST_RESUME_HOLD_MS=30
+# default:
+CONFIG_USB_HOST_RESUME_RECOVERY_MS=20
+# default:
+CONFIG_USB_HOST_SUSPEND_ENTRY_MS=20
+# end of Root Port configuration
+
+# default:
+# CONFIG_USB_HOST_HUBS_SUPPORTED is not set
+# end of Hub Driver Configuration
+
+#
+# Power management
+#
+# end of Power management
+
+# default:
+# CONFIG_USB_HOST_ENABLE_ENUM_FILTER_CALLBACK is not set
+# default:
+CONFIG_USB_OTG_SUPPORTED=y
+# end of USB-OTG
+
+#
+# zlib Configurations
+#
+# default:
+CONFIG_ZLIB_PREFER_PSRAM=y
+# end of zlib Configurations
 
 #
 # LVGL
@@ -5232,248 +5474,6 @@ CONFIG_LV_CHECK_ARG_LOG_MODE=0
 # CONFIG_LV_BUILD_DEMOS is not set
 # end of Demos
 # end of LVGL
-
-#
-# Board Support Package
-#
-# default:
-CONFIG_BSP_ERROR_CHECK=y
-
-#
-# I2C
-#
-# default:
-CONFIG_BSP_I2C_NUM=1
-# default:
-CONFIG_BSP_I2C_FAST_MODE=y
-# default:
-CONFIG_BSP_I2C_CLK_SPEED_HZ=400000
-# end of I2C
-
-#
-# SPIFFS - Virtual File System
-#
-# default:
-# CONFIG_BSP_SPIFFS_FORMAT_ON_MOUNT_FAIL is not set
-# default:
-CONFIG_BSP_SPIFFS_MOUNT_POINT="/spiffs"
-# default:
-CONFIG_BSP_SPIFFS_PARTITION_LABEL="storage"
-# default:
-CONFIG_BSP_SPIFFS_MAX_FILES=2
-# end of SPIFFS - Virtual File System
-
-#
-# uSD card - Virtual File System
-#
-# default:
-# CONFIG_BSP_SD_FORMAT_ON_MOUNT_FAIL is not set
-# default:
-CONFIG_BSP_SD_MOUNT_POINT="/sdcard"
-# end of uSD card - Virtual File System
-
-#
-# Display
-#
-# default:
-CONFIG_BSP_LCD_DPI_BUFFER_NUMS=1
-# end of Display
-
-# default:
-CONFIG_BSP_I2S_NUM=1
-# end of Board Support Package
-
-#
-# IoT Button
-#
-# default:
-CONFIG_BUTTON_PERIOD_TIME_MS=5
-# default:
-CONFIG_BUTTON_DEBOUNCE_TICKS=2
-# default:
-CONFIG_BUTTON_SHORT_PRESS_TIME_MS=180
-# default:
-CONFIG_BUTTON_LONG_PRESS_TIME_MS=1500
-# default:
-CONFIG_BUTTON_LONG_PRESS_HOLD_SERIAL_TIME_MS=20
-# default:
-CONFIG_ADC_BUTTON_MAX_CHANNEL=3
-# default:
-CONFIG_ADC_BUTTON_MAX_BUTTON_PER_CHANNEL=8
-# default:
-CONFIG_ADC_BUTTON_SAMPLE_TIMES=1
-# end of IoT Button
-
-#
-# CMake Utilities
-#
-# default:
-# CONFIG_CU_RELINKER_ENABLE is not set
-# default:
-# CONFIG_CU_DIAGNOSTICS_COLOR_NEVER is not set
-# default:
-CONFIG_CU_DIAGNOSTICS_COLOR_ALWAYS=y
-# default:
-# CONFIG_CU_DIAGNOSTICS_COLOR_AUTO is not set
-# default:
-# CONFIG_CU_GCC_LTO_ENABLE is not set
-# default:
-# CONFIG_CU_GCC_STRING_1BYTE_ALIGN is not set
-# end of CMake Utilities
-
-#
-# Audio Codec Device Configuration
-#
-# default:
-# CONFIG_CODEC_I2C_BACKWARD_COMPATIBLE is not set
-# default:
-CONFIG_CODEC_ES8311_SUPPORT=y
-# default:
-CONFIG_CODEC_ES7210_SUPPORT=y
-# default:
-CONFIG_CODEC_ES7243_SUPPORT=y
-# default:
-CONFIG_CODEC_ES7243E_SUPPORT=y
-# default:
-CONFIG_CODEC_ES8156_SUPPORT=y
-# default:
-CONFIG_CODEC_AW88298_SUPPORT=y
-# default:
-CONFIG_CODEC_ES8389_SUPPORT=y
-# default:
-CONFIG_CODEC_ES8374_SUPPORT=y
-# default:
-CONFIG_CODEC_ES8388_SUPPORT=y
-# default:
-CONFIG_CODEC_TAS5805M_SUPPORT=y
-# default:
-# CONFIG_CODEC_ZL38063_SUPPORT is not set
-# default:
-# CONFIG_CODEC_CJC8910_SUPPORT is not set
-# default:
-# CONFIG_CODEC_DUMMY_SUPPORT is not set
-# default:
-# CONFIG_CODEC_DATA_ADC_SUPPORT is not set
-# end of Audio Codec Device Configuration
-
-#
-# ESP LCD TOUCH
-#
-# default:
-CONFIG_ESP_LCD_TOUCH_MAX_POINTS=5
-# default:
-CONFIG_ESP_LCD_TOUCH_MAX_BUTTONS=1
-# end of ESP LCD TOUCH
-
-#
-# ESP LV Decoder
-#
-# end of ESP LV Decoder
-
-#
-# ESP LV Adapter
-#
-# default:
-# CONFIG_ESP_LVGL_ADAPTER_ENABLE_FS is not set
-# default:
-# CONFIG_ESP_LVGL_ADAPTER_ENABLE_DECODER is not set
-# default:
-# CONFIG_ESP_LVGL_ADAPTER_PARTIAL_AUX_IMG_CACHE is not set
-# default:
-# CONFIG_ESP_LVGL_ADAPTER_ENABLE_FREETYPE is not set
-# default:
-# CONFIG_ESP_LVGL_ADAPTER_LVGL_THREAD_STACK_IN_PSRAM is not set
-# default:
-# CONFIG_ESP_LVGL_ADAPTER_ENABLE_FPS_STATS is not set
-# default:
-# CONFIG_ESP_LVGL_ADAPTER_ENABLE_BUTTON is not set
-# default:
-# CONFIG_ESP_LVGL_ADAPTER_ENABLE_KNOB is not set
-# end of ESP LV Adapter
-
-#
-# mmap file support format
-#
-# default:
-CONFIG_MMAP_FILE_NAME_LENGTH=16
-# end of mmap file support format
-
-#
-# IOT Knob
-#
-# default:
-CONFIG_KNOB_PERIOD_TIME_MS=3
-# default:
-CONFIG_KNOB_DEBOUNCE_TICKS=2
-# default:
-CONFIG_KNOB_HIGH_LIMIT=1000
-# default:
-CONFIG_KNOB_LOW_LIMIT=-1000
-# end of IOT Knob
-
-#
-# libpng
-#
-# default:
-CONFIG_LIBPNG_PREFER_PSRAM=y
-# end of libpng
-
-#
-# USB-OTG
-#
-# default:
-CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=256
-# default:
-CONFIG_USB_HOST_HW_BUFFER_BIAS_BALANCED=y
-# default:
-# CONFIG_USB_HOST_HW_BUFFER_BIAS_IN is not set
-# default:
-# CONFIG_USB_HOST_HW_BUFFER_BIAS_PERIODIC_OUT is not set
-
-#
-# Hub Driver Configuration
-#
-
-#
-# Root Port configuration
-#
-# default:
-CONFIG_USB_HOST_DEBOUNCE_DELAY_MS=250
-# default:
-CONFIG_USB_HOST_RESET_HOLD_MS=30
-# default:
-CONFIG_USB_HOST_RESET_RECOVERY_MS=30
-# default:
-CONFIG_USB_HOST_SET_ADDR_RECOVERY_MS=10
-# default:
-CONFIG_USB_HOST_RESUME_HOLD_MS=30
-# default:
-CONFIG_USB_HOST_RESUME_RECOVERY_MS=20
-# default:
-CONFIG_USB_HOST_SUSPEND_ENTRY_MS=20
-# end of Root Port configuration
-
-# default:
-# CONFIG_USB_HOST_HUBS_SUPPORTED is not set
-# end of Hub Driver Configuration
-
-#
-# Power management
-#
-# end of Power management
-
-# default:
-# CONFIG_USB_HOST_ENABLE_ENUM_FILTER_CALLBACK is not set
-# default:
-CONFIG_USB_OTG_SUPPORTED=y
-# end of USB-OTG
-
-#
-# zlib Configurations
-#
-# default:
-CONFIG_ZLIB_PREFER_PSRAM=y
-# end of zlib Configurations
 # end of Component config
 
 # default:
@@ -5625,9 +5625,10 @@ CONFIG_CONSOLE_UART_BAUDRATE=115200
 # CONFIG_ESP32S3_DEFAULT_CPU_FREQ_160 is not set
 CONFIG_ESP32S3_DEFAULT_CPU_FREQ_240=y
 CONFIG_ESP32S3_DEFAULT_CPU_FREQ_MHZ=240
-# CONFIG_ESP_SYSTEM_PMP_IDRAM_SPLIT is not set
-# CONFIG_ESP_SYSTEM_MEMPROT_FEATURE_VIA_TEE is not set
-# CONFIG_ESP_SYSTEM_MEMPROT_FEATURE is not set
+CONFIG_ESP_SYSTEM_PMP_IDRAM_SPLIT=y
+CONFIG_ESP_SYSTEM_MEMPROT_FEATURE_VIA_TEE=y
+CONFIG_ESP_SYSTEM_MEMPROT_FEATURE=y
+# CONFIG_ESP_SYSTEM_MEMPROT_FEATURE_LOCK is not set
 CONFIG_SYSTEM_EVENT_QUEUE_SIZE=32
 CONFIG_SYSTEM_EVENT_TASK_STACK_SIZE=2304
 CONFIG_MAIN_TASK_STACK_SIZE=3584

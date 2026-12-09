@@ -1036,6 +1036,20 @@ int tg18_sf_fast(void *ctx, uint32_t a, uint32_t *v, int wr) {
     }
     *p = old; return 0;
 }
+/* TamaNest 2026-12-05: one "program" call of the firmware's flash driver done at once (t18cpu.c fp_native): what the
+ * flash chip sees from it - write enable, page program with the address and the data, then the status read that
+ * ends the call (the response register keeps that status, as after the real call). 0 = not possible here. */
+int tg18_sf_prog_native(void *ctx, uint32_t a, const uint8_t *d, uint32_t n)
+{
+    tg18_t *t = (tg18_t *)ctx; spiflash_t *s = &t->sf;
+    if (s->cs || s->powerdown) return 0;
+    sf_cs(t, 1); sf_xfer(t, 0x06); sf_cs(t, 0);
+    sf_cs(t, 1); sf_xfer(t, 0x02); sf_xfer(t, (uint8_t)(a >> 16)); sf_xfer(t, (uint8_t)(a >> 8)); sf_xfer(t, (uint8_t)a);
+    for (uint32_t i = 0; i < n; i++) sf_xfer(t, d[i]);
+    sf_cs(t, 0);
+    sf_cs(t, 1); sf_xfer(t, 0x05); s->out = sf_xfer(t, 0xFF); sf_cs(t, 0);
+    return 1;
+}
 uint32_t *tg18_sf_regp(void *ctx) { return reg((tg18_t *)ctx, 0xC0150004u); }
 uint8_t *tg18_sf_outp(void *ctx) { return &((tg18_t *)ctx)->sf.out; }
 /* 1.6.8: a word store to 0xC0150008 (send a byte, the answer comes into sf.out), from j_slow */
@@ -1450,8 +1464,15 @@ void tg18_run_cycles(tg18_t *t, uint64_t target) {
 #endif
     }
 }
+/* TamaNest: a run may end a little past its target (the last instruction, or a native routine such as the flash
+ * driver's program call: up to ~2900 cycles). The next run then ends at the old target + its length, so the overrun is
+ * taken off the next run instead of adding game time (the game clock would otherwise run fast while the game saves). */
+static uint64_t s_run_tgt;
 void tg18_run_us(tg18_t *t, uint32_t us) {
-    tg18_run_cycles(t, t->cpu.cycles + (uint64_t)us * t->cpu_hz / 1000000u);
+    uint64_t c = t->cpu.cycles, n = (uint64_t)us * t->cpu_hz / 1000000u;
+    uint64_t tg = (s_run_tgt <= c && c - s_run_tgt < n) ? s_run_tgt + n : c + n;
+    s_run_tgt = tg;
+    tg18_run_cycles(t, tg);
 }
 void tg18_run_us_off(tg18_t *t, uint32_t us, void (*on)(void)) {
     uint64_t target = t->cpu.cycles + (uint64_t)us * t->cpu_hz / 1000000u;

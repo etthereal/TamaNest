@@ -280,6 +280,9 @@ static esp_err_t net_download_once(const char *url, uint8_t **mem, long *got, vo
     if (err == ESP_OK && !buf) err = ESP_ERR_NO_MEM;
     long done = 0;
     while (err == ESP_OK) {
+        if (len > 0 && done == len) break;           /* (2026-12-08) all of it: done. Before, it went on to "grow" the
+                                                      * full buffer to 4 MB first, which fails when PSRAM has no 4 MB
+                                                      * block (the LCD 1.54 after a few games) -> endless retries */
         if (done == cap) {                           /* size not announced: grow */
             if (cap >= NET_MAX_FILE) { err = ESP_ERR_INVALID_SIZE; break; }
             long nc = cap * 2 > NET_MAX_FILE ? NET_MAX_FILE : cap * 2;

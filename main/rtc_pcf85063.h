@@ -12,3 +12,7 @@ bool rtc_write(const rtc_time_t *t);
 uint32_t rtc_to_secs(const rtc_time_t *t);
 void rtc_from_secs(uint32_t s, rtc_time_t *t);
 int rtc_days_in_month(int year, int month);
+/* LCD 1.54 (no clock chip): remember the current time, restored after a power loss (no-op on the AMOLED 2.16). */
+void rtc_save_time(void);
+/* LCD 1.54: true while the clock runs from the remembered time and the player has not kept or set it yet. */
+bool rtc_restored(void);

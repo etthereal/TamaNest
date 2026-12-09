@@ -183,9 +183,11 @@ CONFIG_ESP_WIFI_RX_BA_WIN=2
 CONFIG_FREERTOS_IDLE_TIME_BEFORE_SLEEP=3
 CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=4
 # CONFIG_BT_NIMBLE_SM_SIGN_CNT is not set
-# Memory protection (PMS) is off: the Meets/On translator (components/t18_core/t18xjit.c) turns the game's code into
-# ESP32 code in internal RAM and runs it there, which memory protection forbids. Firmware updates are still checked
-# against TamaNest's signing key before they are installed (main/update_key.h), whatever this setting.
-# CONFIG_ESP_SYSTEM_MEMPROT is not set
-# CONFIG_ESP_SYSTEM_MEMPROT_FEATURE is not set
+# Memory protection (PMS) is on but not locked (2026-12-05): the Meets/On translator (components/t18_core/t18xjit.c)
+# turns the game's code into ESP32 code in internal RAM and runs it there, so it opens the rule "no code from that RAM"
+# only while a Meets/On game runs and closes it again afterwards. Firmware updates are also checked against
+# TamaNest's signing key before they are installed (main/update_key.h).
+CONFIG_ESP_SYSTEM_MEMPROT=y
+CONFIG_ESP_SYSTEM_MEMPROT_PMS=y
+# CONFIG_ESP_SYSTEM_MEMPROT_PMS_LOCK is not set
 # CONFIG_ESP_SYSTEM_PMP_IDRAM_SPLIT is not set

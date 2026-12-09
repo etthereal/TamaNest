@@ -1601,6 +1601,53 @@ static void thumb_run(arm7_t *c, uint64_t lim, uint32_t hpc, uint32_t ipc, uint3
 #endif
 
 
+#ifdef T18_THUMB_FAST
+/* 2026-12-05: the flash driver's "program" call (ARM, RAM; Magic EN 0xF8003180: r0 = flash address, r1 = data, r2 = length;
+ * splits at 256-byte pages and calls the page program routine). The game writes its flash 2 bytes at a time through it
+ * (~266,000 calls when the On sets itself up the first time, each ~1,500 instructions and ~60 device accesses: wait for
+ * ready, write enable, the command, the data, wait for ready). For 2 bytes inside one page it is done here at once:
+ * the same commands reach the flash model (tg18_sf_prog_native), 2895 cycles are charged (measured: every
+ * uninterrupted 2-byte call takes 2895), r0 = 0, r1-r3/r12 and the flags as the driver leaves them, back at lr (Thumb when
+ * odd). It may run past the end of the time slice (by < 2895 cycles; an interrupt due meanwhile waits until after it,
+ * ~1% of calls). Not done (interpreted as before): other lengths, a stop address in the driver, recording. */
+uint32_t t18_fp_pc, t18_fp_calls;
+static const uint32_t FP_HEAD[12] = { 0xe92d47f0u, 0xe1a07000u, 0xe1a08001u, 0xe20040ffu, 0xe0843002u, 0xe28350ffu,
+    0xe1a05425u, 0xe2644c01u, 0xe1540002u, 0x21a04002u, 0xe3540c01u, 0x0a000040u };
+#define FP_CYC 2895
+void t18_fp_find(void)
+{
+    t18_fp_pc = 0; int n = 0; uint32_t f = 0;
+    for (uint32_t o = 0; o + sizeof FP_HEAD <= T18_SRAM_SIZE; o += 4)
+        if (ld32(t18_sram + o) == FP_HEAD[0] && !memcmp(t18_sram + o, FP_HEAD, sizeof FP_HEAD)) { f = 0xF8000000u + o; n++; }
+    if (n == 1) t18_fp_pc = f;
+}
+int tg18_sf_prog_native(void *ctx, uint32_t a, const uint8_t *d, uint32_t n);
+static inline int fp_stop_in(uint32_t s) { return s - (t18_fp_pc - 0x1C00u) < 0x1E00u; }   /* (the driver's code around it) */
+static int fp_native(arm7_t *c, uint32_t pc, int32_t left, uint32_t hpc, uint32_t ipc, uint32_t ppc)
+{
+    uint32_t *R = c->r, a = R[0];
+    if (c->watch || R[2] != 2u || (a & 0xFFu) > 0xFEu || left <= 0 || fp_stop_in(hpc) || fp_stop_in(ipc) || fp_stop_in(ppc)) return 0;
+    if (memcmp(t18_sram + (pc - 0xF8000000u), FP_HEAD, sizeof FP_HEAD)) return 0;
+    const uint8_t *d = tf_rd(R[1], 1), *d1 = tf_rd(R[1] + 1u, 1);
+    if (!d || !d1) return 0;
+    uint8_t b[2] = { *d, *d1 };
+    if (!tg18_sf_prog_native(c->ctx, a & 0xFFFFFFu, b, 2)) return 0;
+    R[0] = 0; R[1] = 0xD0000000u; R[2] = 1u; R[3] = 0; R[12] = 0xC0150000u;   /* (as the driver leaves them: checked on every call) */
+    t18_fp_calls++;
+    return 1;
+}
+#endif
+#if defined(T18_FP_TEST) && defined(T18_THUMB_FAST)
+#include <stdio.h>
+uint8_t t18_flash_rd(uint32_t a);
+static uint32_t vf_ok, vf_irq, vf_bad, vf_flag, vf_reg[16];
+static void fp_vf_report(void)
+{
+    fprintf(stderr, "FPVF calls ok (2895 cycles) %u, interrupted %u, WRONG %u | flags not ZC %u | r1-r3,r12 not D0000000/1/0/C0150000: %u %u %u %u | r4-r11 changed:", vf_ok, vf_irq, vf_bad, vf_flag, vf_reg[1], vf_reg[2], vf_reg[3], vf_reg[12]);
+    for (int i = 4; i < 12; i++) fprintf(stderr, " %u", vf_reg[i]);
+    fprintf(stderr, "\n");
+}
+#endif
 #ifdef T18_ARM_FAST
 /* TamaNest 2026-11-26: ARM instructions back to back, as thumb_run (same stops, same lazy flags, same countdown).
  * Fast: data processing with an immediate or an immediate-shifted register (not writing r15), LDR/STR with an
@@ -2047,6 +2094,15 @@ static void arm_run(arm7_t *c, uint64_t lim, uint32_t hpc, uint32_t ipc, uint32_
                 seq = tf_next_stop(pc, st.hpc, st.ipc, st.ppc);
                 continue;
             }
+            if (__builtin_expect(pc == t18_fp_pc, 0) && pc && fp_native(c, pc, left, st.hpc, st.ipc, st.ppc)) {
+                left -= FP_CYC; fnz = 0; fc = 1; fv = 0;  /* (flags of its last "cmp r9, #0") */
+                pc = R[14];
+                if (pc & 1u) { R[15] = pc & ~1u; AF_FLAGS(); c->cpsr |= ARM7_T; c->cycles = AF_CYC(); c->last_pc = t18_fp_pc; return; }
+                pc &= ~3u; p4 = pc + 4;
+                if (pc == st.hpc || pc == st.ipc || pc == st.ppc || left <= 0) goto af_out;
+                seq = tf_next_stop(pc, st.hpc, st.ipc, st.ppc);
+                continue;
+            }
             if (sx_in(pc) && st.hpc - t18_sx_pc >= sizeof SX_LOOP && st.ipc - t18_sx_pc >= sizeof SX_LOOP && st.ppc - t18_sx_pc >= sizeof SX_LOOP) {                              /* the flash send-and-receive loop natively */
                 uint32_t lastpc; int stop;
                 if (NATT(1, sx_native(c, &pc, &lastpc, &left, &fnz, &fc, &fv, st.base, st.left0, st.mult, &stop))) {
@@ -2076,7 +2132,7 @@ static void arm_run(arm7_t *c, uint64_t lim, uint32_t hpc, uint32_t ipc, uint32_
             if (!xb || left < (int32_t)xb->maxcyc || st.hpc - pc - 1u < xb->len - 1u || st.ipc - pc - 1u < xb->len - 1u || st.ppc - pc - 1u < xb->len - 1u) break;
             xc.fnz = fnz; xc.fc = fc; xc.fv = fv; xc.cyc = 0; xc.left = left;
             xc.base = st.base; xc.left0 = st.left0; xc.mult = st.mult; xc.stop = 0;
-            if (pc != t18_spi_pc && !sx_in(pc) && pc != t18_mc_pc && pc != t18_dl_a && pc != t18_dl_b && pc != st.hpc && pc != st.ipc && pc != st.ppc) xj_dispadd(pc | 1u, xb);
+            if (pc != t18_spi_pc && !sx_in(pc) && pc != t18_mc_pc && pc != t18_fp_pc && pc != t18_dl_a && pc != t18_dl_b && pc != st.hpc && pc != st.ipc && pc != st.ppc) xj_dispadd(pc | 1u, xb);
             {
             #ifdef T18_PROF_CC
             uint32_t xc0_ = t18_ccount();
@@ -2113,7 +2169,7 @@ static void arm_run(arm7_t *c, uint64_t lim, uint32_t hpc, uint32_t ipc, uint32_
             pc = xc.npc; p4 = pc + 4;
             if (xc.slot) {
                 xj_ent *tb = xj_find(pc | 1u);
-                if (tb && tb->fn && pc != t18_spi_pc && !sx_in(pc) && pc != t18_mc_pc && pc != t18_dl_a && pc != t18_dl_b && pc != st.hpc && pc != st.ipc && pc != st.ppc
+                if (tb && tb->fn && pc != t18_spi_pc && !sx_in(pc) && pc != t18_mc_pc && pc != t18_fp_pc && pc != t18_dl_a && pc != t18_dl_b && pc != st.hpc && pc != st.ipc && pc != st.ppc
                     && st.hpc - pc - 1u >= tb->len - 1u && st.ipc - pc - 1u >= tb->len - 1u && st.ppc - pc - 1u >= tb->len - 1u)
                     xj_link(xc.slot, tb);
                 else xj_dynmark(xc.slot);
@@ -2449,7 +2505,10 @@ int64_t arm7_run(arm7_t *c, uint64_t target) {
          * a device access (attn), the pc reaching the picture fill or the known idle loop, or the time of the next idle
          * check / the end of the run. Until then instructions run back to back. Same results as the loop below. */
         {
-            uint64_t lim = t18_idle_on && c->idle_next < target ? c->idle_next : target;
+            /* (2026-12-05) not while an interrupt waits (attn): idle_due does not run then, so a passed idle_next stayed in the
+             * past and every instruction came back here (the On saves with interrupts off and the timer's waiting: ~35
+             * trips through this loop per 2 flash bytes, nothing translated ran) */
+            uint64_t lim = t18_idle_on && !c->attn && c->idle_next < target ? c->idle_next : target;
             uint32_t hpc = 1u, ppc = 1u;
 #ifdef T18_HLE_FILL
             hpc = t18_hle_pc; ppc = t18_pix_pc;
@@ -2517,6 +2576,53 @@ int64_t arm7_run(arm7_t *c, uint64_t target) {
 #endif
 #ifdef T18_PROF
         t18_prof(pc, c->cpsr & ARM7_T);
+#endif
+#if defined(T18_FP_TEST) && defined(T18_THUMB_FAST)
+        /* (Mac test only: VERIFY=1 runs every eligible call interpreted and checks what fp_native would have done) */
+        {
+            static int vf_on = -1, act; static uint32_t r0[16], cp0, a0, d0[2], o0[2], ret0, sp0, mult0; static uint64_t cy0;
+            static uint32_t n_ok, n_irq, n_bad, n_regdiff[16], n_flagdiff;
+            extern uint32_t g_progs; static uint32_t pg0;
+            if (vf_on < 0) { vf_on = getenv("VERIFY") != NULL; if (vf_on) atexit(fp_vf_report); }
+            if (vf_on) {
+                if (act && pc == (ret0 & ~1u) && c->r[13] == sp0 && (((c->cpsr & ARM7_T) != 0) == ((ret0 & 1u) != 0))) {
+                    act = 0; int bad = 0;
+                    uint64_t used = (c->cycles - cy0) / (mult0 ? mult0 : 1u);
+                    uint8_t f0 = t18_flash_rd(a0 & 0x7FFFFFu), f1 = t18_flash_rd((a0 + 1u) & 0x7FFFFFu);
+                    if (f0 != (uint8_t)(o0[0] & d0[0]) || f1 != (uint8_t)(o0[1] & d0[1]) || g_progs - pg0 != 2u) bad = 1;
+                    if (c->r[0] != 0) bad = 1;
+                    for (int i = 4; i < 12; i++) if (c->r[i] != r0[i]) { n_regdiff[i]++; bad = 1; }
+                    if (c->r[1] != 0xD0000000u) n_regdiff[1]++;
+                    if (c->r[2] != 1u) n_regdiff[2]++;
+                    if (c->r[3] != 0u) n_regdiff[3]++;
+                    if (c->r[12] != 0xC0150000u) n_regdiff[12]++;
+                    if ((c->cpsr >> 28) != 6u) n_flagdiff++;
+                    if (bad) { if (n_bad++ < 5) fprintf(stderr, "FPVF bad at %06x: flash %02x %02x (want %02x %02x) progs %u r0 %08x used %llu\n", a0, f0, f1, (uint8_t)(o0[0] & d0[0]), (uint8_t)(o0[1] & d0[1]), g_progs - pg0, c->r[0], (unsigned long long)used); }
+                    else if (used == FP_CYC) n_ok++; else { n_irq++; if (n_irq < 4) fprintf(stderr, "FPVF interrupted call: %llu cycles\n", (unsigned long long)used); }
+                }
+                if (!act && pc == t18_fp_pc && pc && !(c->cpsr & ARM7_T) && !c->watch && c->r[2] == 2u && (c->r[0] & 0xFFu) <= 0xFEu
+                    && !memcmp(t18_sram + (pc - 0xF8000000u), FP_HEAD, sizeof FP_HEAD)) {
+                    const uint8_t *d = tf_rd(c->r[1], 1), *d1 = tf_rd(c->r[1] + 1u, 1);
+                    if (d && d1) {
+                        act = 1; memcpy(r0, c->r, sizeof r0); cp0 = c->cpsr; a0 = c->r[0] & 0xFFFFFFu; d0[0] = *d; d0[1] = *d1;
+                        o0[0] = t18_flash_rd(a0 & 0x7FFFFFu); o0[1] = t18_flash_rd((a0 + 1u) & 0x7FFFFFu);
+                        ret0 = c->r[14]; sp0 = c->r[13]; cy0 = c->cycles; mult0 = c->cyc_mult; pg0 = g_progs;
+                    }
+                }
+                vf_ok = n_ok; vf_irq = n_irq; vf_bad = n_bad; vf_flag = n_flagdiff; memcpy(vf_reg, n_regdiff, sizeof vf_reg);
+            }
+        }
+#endif
+#if defined(T18_FP_TEST) && defined(T18_THUMB_FAST)
+        /* (Mac test only: fp_native in the plain interpreter loop; on the device it runs in arm_run) */
+        if (pc == t18_fp_pc && pc && !(c->cpsr & ARM7_T) && !getenv("NOFP")) {
+            uint64_t sp_ = target > c->cycles ? (target - c->cycles) / (c->cyc_mult ? c->cyc_mult : 1u) : 0;
+            if (fp_native(c, pc, sp_ > 0x1000000u ? 0x1000000 : (int32_t)sp_, 1u, 1u, 1u)) {
+                c->cycles += (uint64_t)FP_CYC * c->cyc_mult; c->cpsr = (c->cpsr & 0x0FFFFFFFu) | 0x60000000u;
+                uint32_t l = c->r[14]; if (l & 1u) { c->cpsr |= ARM7_T; c->r[15] = l & ~1u; } else c->r[15] = l & ~3u;
+                continue;
+            }
+        }
 #endif
         if (c->cpsr & ARM7_T) { c->r[15] = pc + 2; cyc = exec_thumb(c, rd16(c, pc)); }
         else { c->r[15] = pc + 4; cyc = exec_arm(c, rd32a(c, pc)); }

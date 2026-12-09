@@ -243,6 +243,8 @@ typedef struct TcProf {
     uint32_t mem_rd, mem_wr, io_rd, io_wr, fetchwin, tick;
     uint64_t halt_cyc;
     uint64_t tick_host_cyc;           /* ESP cycles spent in periph_tick from tc_exec */
+    uint64_t d2_cyc, nb_cyc, hr_cyc; uint32_t d2_n, nb_n, hr_n;
+    uint32_t nb_why[6], nb_wreg[16], nb_wa[8], nb_wac[8], nb_wl[4], nb_wlc[4];   /* (dev) why busy-loop passes were not skippable */   /* (2026-12-06 dev) ESP cycles in native draw loops / busy-loop checks / resumes */
     uint32_t irq_taken;
     uint32_t exec_calls;
     uint64_t idle_cyc;               /* guest cycles fast-forwarded by idle-loop skipping */
@@ -254,6 +256,9 @@ typedef struct TcProf {
 extern TcProf tc_prof;
 extern uint32_t tc_slow_ops;
 extern uint32_t tc_side_ops;
+extern uint32_t tc_dg_slow, tc_dg_blk[128];
+extern uint32_t tc_side_last;   /* (dev) address of the last side-effect access */
+extern uint32_t tc_dg_h, tc_dg_k[256], tc_dg_c[256]; extern uint64_t tc_dg_v[256]; void tc_dg_pc_add(uint32_t pc, uint32_t h);
 extern volatile uint32_t tc_idle_events;
 extern int tc_hle_draw_on;          /* Plus Color draw-window routine in native code (1 = on) */
 extern uint32_t tc_hle_draw_runs;

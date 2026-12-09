@@ -12,6 +12,7 @@
 #include "esp_heap_caps.h"
 #include "t18soc.h"
 #include "t18_game.h"
+#include "t18cpu.h"
 
 static const char *TAG = "TamaNest";
 
@@ -51,6 +52,88 @@ void t18_flash_erase(uint32_t a, uint32_t size)
         uint8_t *p = cow(x >> 16); if (p) memset(p + (x & 0xFFFF), 0xFF, n);
     }
     s_written = true;
+}
+
+void t18g_ram_copy(uint8_t *dst) { memcpy(dst, t18_sram, T18_SRAM_SIZE); }
+/* Away from home (2026-12-06, the owner's On Magic snapshots): the game's icon menu calls the outing (store, park, ...)
+ * from icon 5 and the Tama Hotel from icon 6; while one runs, its return address sits in the dispatcher's frame on
+ * the stack. The dispatcher is found in the ROM by its code (literal loads / calls / branches masked), so On Magic,
+ * Fairy and Wondergarden all work. Return addresses = start + 0x23 (outing) / + 0x59 (hotel), Thumb (+1 included). */
+static const uint16_t AWAY_V[] = {0x4b00, 0x701c, 0x4b00, 0x701c, 0x2352, 0x4a00, 0x5cd3, 0x2b01, 0xd000, 0x4b00, 0x0000, 0x0000, 0x2800, 0xd100, 0x4b00, 0x0000, 0x0000, 0x0023, 0x2800, 0xd100, 0x4b00, 0x781b, 0x4a00, 0x7013, 0xe000, 0x4b00, 0x701c, 0x4b00, 0x701c, 0x2352, 0x4a00, 0x5cd3, 0x2b01, 0xd100, 0xe000, 0x4b00, 0x0000, 0x0000, 0x2800, 0xd000, 0xe000, 0x4b00, 0x0000, 0x0000, 0x2800, 0xd000, 0x4b00, 0x701c, 0x4b00, 0x701c, 0x4b00, 0x0000, 0x0000};
+static const uint16_t AWAY_M[] = {0xff00, 0xffff, 0xff00, 0xffff, 0xffff, 0xff00, 0xffff, 0xffff, 0xff00, 0xff00, 0x0000, 0x0000, 0xffff, 0xff00, 0xff00, 0x0000, 0x0000, 0xffff, 0xffff, 0xff00, 0xff00, 0xffff, 0xff00, 0xffff, 0xf800, 0xff00, 0xffff, 0xff00, 0xffff, 0xffff, 0xff00, 0xffff, 0xffff, 0xff00, 0xf800, 0xff00, 0x0000, 0x0000, 0xffff, 0xff00, 0xf800, 0xff00, 0x0000, 0x0000, 0xffff, 0xff00, 0xff00, 0xffff, 0xff00, 0xffff, 0xff00, 0x0000, 0x0000};
+static uint32_t s_away_ret[3];
+static uint32_t s_home_byte;                     /* RAM byte that is 1 while the home room is on screen, 0 = not found */
+static uint16_t fhw(const uint8_t *const blk[128], uint32_t a)
+{
+    const uint8_t *b = blk[a >> 16];
+    return b ? (uint16_t)(b[a & 0xFFFF] | b[(a & 0xFFFF) + 1] << 8) : 0xFFFF;
+}
+static void find_away(const uint8_t *const blk[128])
+{
+    s_away_ret[0] = s_away_ret[1] = s_away_ret[2] = 0; s_home_byte = 0;
+    const int n = (int)(sizeof AWAY_V / sizeof AWAY_V[0]);
+    for (uint32_t a = 0x100000; a < 0x200000; a += 2) {
+        if ((fhw(blk, a) & AWAY_M[0]) != AWAY_V[0]) continue;
+        int k = 1;
+        while (k < n && (fhw(blk, a + 2u * (uint32_t)k) & AWAY_M[k]) == AWAY_V[k]) k++;
+        if (k < n) continue;
+        s_away_ret[0] = 0x20000000u + a + 0x23; s_away_ret[1] = 0x20000000u + a + 0x59;
+        /* CONNECTION (4th icon, the game's case 3; the owner's snapshots in its menu, "TAMAGOTCHI DOWNLOAD APP" and
+         * "PLEASE PLACE YOUR DEVICES..." all sit in the call at case-5 start - 0x32): "ldr r3; bl; movs r3,r4;
+         * cmp r0,#0; bne; ldr r3; ldrb r3,[r3]" - its return is 0x2d before the outing case (all three On ROMs) */
+        uint32_t c = a - 0x34;
+        if ((fhw(blk, c) & 0xff00) == 0x4b00 && (fhw(blk, c + 2) & 0xf800) == 0xf000 && fhw(blk, c + 6) == 0x0023
+            && fhw(blk, c + 8) == 0x2800 && fhw(blk, c + 10) == 0xd101 && fhw(blk, c + 14) == 0x781b)
+            s_away_ret[2] = 0x20000000u + a - 0x2d;
+        /* The home-room byte (2026-12-06): the outing case starts by loading its address ("ldr r3, [pc, #n]" 4 bytes
+         * in). On D75F (all three), Meets Magic D7C6, Fantasy / Pastel / Sweets D74B, Sanrio D7C7, Some D833 -
+         * checked against the literal pools of all nine ROMs on the Mac. */
+        uint16_t ld = fhw(blk, a + 4);
+        if ((ld & 0xF800) == 0x4800) {
+            uint32_t lit = ((a + 8) & ~3u) + (ld & 0xFFu) * 4u;
+            uint32_t w = (uint32_t)fhw(blk, lit) | (uint32_t)fhw(blk, lit + 2) << 16;
+            if (w >= 0xF8000000u && w < 0xF8000000u + T18_SRAM_SIZE) s_home_byte = w;
+        }
+        ESP_LOGI(TAG, "Meets/On: outing calls at %08lx / %08lx, connection %08lx, home-room byte %08lx", (unsigned long)s_away_ret[0],
+                 (unsigned long)s_away_ret[1], (unsigned long)s_away_ret[2], (unsigned long)s_home_byte);
+        return;
+    }
+    ESP_LOGI(TAG, "Meets/On: outing menu not found (no away detection)");
+}
+uint32_t t18g_home_byte(void) { return s_home_byte; }
+int t18g_away(void)
+{
+    if (!s_away_ret[0] || !t18_sram) return -1;
+    for (uint32_t o = 0x17800; o < 0x17A00; o += 4) {     /* the main loop's frames (the stack's top part) */
+        uint32_t w; memcpy(&w, t18_sram + o, 4);
+        if (w == s_away_ret[0] || w == s_away_ret[1] || (s_away_ret[2] && w == s_away_ret[2])) return 1;
+    }
+    return 0;
+}
+
+int t18g_ram_rd(uint32_t a) { a -= 0xF8000000u; return t18_sram && a < T18_SRAM_SIZE ? t18_sram[a] : -1; }
+
+/* DLC (dlc.c): bytes put straight into the flash (not flash programming: the slot was filled with 0xFF first). The
+ * native-code translator and the polling memo are told, like after the game's own writes. */
+extern uint32_t t18_flash_gen, t18_flash_wm[4], t18_flash_wn;
+static void flash_told(uint32_t a, uint32_t n)
+{
+    for (uint32_t b = a >> 16; b <= ((a + n - 1u) >> 16) && b < 128u; b++) t18_flash_wm[b >> 5] |= 1u << (b & 31);
+    t18_flash_wn++; t18_flash_gen++; s_written = true;
+}
+void t18g_flash_put(uint32_t a, const uint8_t *d, uint32_t n)
+{
+    a &= 0x7FFFFF;
+    if (!n) return;
+    for (uint32_t i = 0; i < n; i++) { uint8_t *p = cow((a + i) >> 16); if (p) p[(a + i) & 0xFFFF] = d[i]; }
+    flash_told(a, n);
+}
+void t18g_flash_fill(uint32_t a, uint8_t v, uint32_t n)
+{
+    a &= 0x7FFFFF;
+    if (!n) return;
+    for (uint32_t i = 0; i < n; i++) { uint8_t *p = cow((a + i) >> 16); if (p) p[(a + i) & 0xFFFF] = v; }
+    flash_told(a, n);
 }
 
 static uint32_t fnv(const uint8_t *p, uint32_t n, uint32_t h) { while (n--) { h ^= *p++; h *= 16777619u; } return h; }
@@ -146,6 +229,50 @@ static void rtc_set_cb(void *t) { (void)t; s_clock_set = true; }
 
 uint32_t t18g_state_bytes(void) { return tg18_struct_size(); }
 
+/* The game's Param block (the pet's data) in the guest SRAM, found like Paramix Studio does it (emu.js t18Param,
+ * GPL-3.0): the literal pool of DispYobidashiIconInit holds the block's address right before the address of its debug
+ * text. All three On ROMs: 0xF800D864. 0 = not found. */
+static uint32_t s_param;
+static uint32_t find_param(const uint8_t *const blk[128])
+{
+    static const char PAT[] = "DispYobidashiIconInit() pYobi";
+    const size_t PL = sizeof PAT - 1;
+    uint32_t s = 0;
+    for (int b = 0; b < 64 && !s; b++) {                  /* first 4 MB (the text sits near 1.7 MB) */
+        if (!blk[b]) continue;
+        const uint8_t *m = memmem(blk[b], 0x10000, PAT, PL);
+        if (m) s = (uint32_t)b << 16 | (uint32_t)(m - blk[b]);
+    }
+    if (!s) return 0;
+    while (s > 0 && t18_flash_rd(s - 1) != 0) s--;        /* the start of the text */
+    const uint32_t want = 0x20000000u + s;
+    for (int b = 0; b < 64; b++) {
+        if (!blk[b]) continue;
+        const uint32_t *w = (const uint32_t *)blk[b];
+        for (int i = 0; i < 0x4000; i++) if (w[i] == want) {
+            uint32_t at = (uint32_t)b << 16 | (uint32_t)i * 4;
+            if (at < 4) continue;
+            uint32_t v = t18_flash_rd(at - 4) | t18_flash_rd(at - 3) << 8 | t18_flash_rd(at - 2) << 16 | (uint32_t)t18_flash_rd(at - 1) << 24;
+            return v >= 0xF800C000u && v <= 0xF800F000u ? v : 0;
+        }
+    }
+    return 0;
+}
+uint32_t t18g_param_addr(void) { return s_param; }
+int t18g_param_rd(uint32_t off, int n)
+{
+    if (!s_param || !t18_sram) return -1;
+    uint32_t v = 0, a = s_param - 0xF8000000u + off;
+    for (int i = 0; i < n; i++) v |= t18_sram_rd(a + (uint32_t)i, 1) << (8 * i);
+    return (int)v;
+}
+void t18g_param_wr(uint32_t off, uint32_t v, int n)
+{
+    if (!s_param || !t18_sram) return;
+    uint32_t a = s_param - 0xF8000000u + off;
+    for (int i = 0; i < n; i++) t18_sram_wr(a + (uint32_t)i, (v >> (8 * i)) & 0xFFu, 1);
+}
+
 bool t18g_open(const uint8_t *const blk[128], void *state_mem)
 {
     { void t18_idle_reset(void), t18_memo_reset(void); t18_idle_reset(); t18_memo_reset(); }
@@ -158,6 +285,10 @@ bool t18g_open(const uint8_t *const blk[128], void *state_mem)
     T = state_mem ? state_mem : heap_caps_calloc(1, tg18_struct_size(), MALLOC_CAP_SPIRAM);
     if (!t18_sram || !s_pic || !T) { ESP_LOGE(TAG, "T18: out of memory"); t18g_close(); return false; }
     tg18_init(T, blk[0] ? blk[0] : (const uint8_t *)"", 0x800000);   /* its address searches read through t18_fblk */
+    s_param = find_param(blk);
+    find_away(blk);
+    tg18_set_param_addr(T, s_param);
+    ESP_LOGI(TAG, "Meets/On: pet data at %08lx", (unsigned long)s_param);
     tg18_set_present(T, present, NULL);
     { extern void (*t18_hle_done_fn)(void); t18_hle_done_fn = fill_done_cb; }
     tg18_set_rtc_cb(T, rtc_set_cb);

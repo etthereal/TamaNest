@@ -1,3 +1,264 @@
+# TamaNest 1.6.1
+
+## A big thank you to Rurounik
+
+1.6.1 is a small fix on top of 1.6.0, and most of 1.6.0 is **Rurounik**'s work. They built and researched the Digimon
+battles, Tama-Go figures, Friends Bump, the AUDIO modes, the classic palettes, case taps, the Connection V3 restart and
+the new D-Tector inputs, and shared the ideas behind the faster Meets/On drawing. I brought their work over into
+TamaNest and tested it on both boards. Thank you, Rurounik! See the 1.6.0 notes below for everything that is new.
+
+## Fixes
+
+- **Online updates:** CHECK ONLINE could keep downloading the update over and over, mostly on the LCD 1.54 after
+  playing a few games. Fixed for future updates.
+
+**Updating to 1.6.1 itself:** if CHECK ONLINE keeps downloading, turn TamaNest off and on again (home menu > POWER
+OFF), then go straight to SETTINGS > UPDATE > CHECK ONLINE before starting a game. You can also update from the
+installer page or the SD card.
+
+<br>
+
+# TamaNest 1.6.0
+
+**If CHECK ONLINE keeps downloading over and over:** turn TamaNest off and on again (home menu > POWER OFF), then go
+straight to SETTINGS > UPDATE > CHECK ONLINE before starting a game. You can also update from the installer page or the
+SD card. This is fixed in 1.6.1.
+
+## A big thank you to Rurounik
+
+Most of this update is **Rurounik**'s work. They built and researched the Digimon battles, Tama-Go figures, Friends
+Bump, the AUDIO modes, the classic palettes, case taps, the Connection V3 restart and the new D-Tector inputs, and
+shared the ideas behind the faster Meets/On drawing. I brought their work over into TamaNest and tested it on both
+boards. Thank you, Rurounik!
+
+## New for the classic toys
+
+- **Digimon battles.** Choose connect in your Digimon's battle menu, then tap the screen: your Digimon automatically starts a fight
+  from one of your Digimon ROMs (V1-V4), run by a second copy of the emulator. Both toys play the battle out
+  themselves, nothing is made up by TamaNest. The opponents are prepared in the background the first time you play
+  a Digimon ROM (about a minute) and kept on the SD card.
+- **Tama-Go figures.** Put your figure dumps in `dlc/TAMAGO/` (folders are fine), then quick menu > DLC in the
+  Tama-Go. The figure stays on when you leave and come back, until you take it off.
+- **Friends Bump.** In the Friends' Bump screen (BFF or Special), tap the screen and a pretend friend or kiosk
+  answers. Visiting a friend's pet is not supported yet.
+- **AUDIO** (quick menu, every game): ORIGINAL, FILTERED (a softer tone) or ENHANCED (a brighter tone), for each
+  game.
+- **PALETTE** (quick menu, classic toys): 22 colour sets for the LCD, or your own with CUSTOM, for each game. Palettes are most noticeable when you are not already using skins.
+- **Angel, Morino, Umino:** tap the device (motion sensor) for the toy's case contact. What each game does with it
+  still needs testing, so please tell us what you find.
+- **D-Tector (beta):** the step counter, the light sensor and the trigger have been reworked to follow the real toy
+  more closely. These changes are still untested, so the D-Tector stays in beta.
+
+## New for Meets/On/Some
+
+- **Locations as DLC.** Put location files in `dlc/ON/`, then quick menu > DLC > ADD FROM SD. A new location replaces
+  the one already on the toy, as on the real one.
+- **Fan-made items:** DLC files whose check number does not match (often fan translations) are now listed with a
+  **!** and can be added anyway. Before, they were hidden.
+- Faster drawing in busy scenes.
+
+## Fixes
+
+- **Connection V3:** RESTART ROM no longer loses your pet. The game is saved first, then the toy is reset; on the egg,
+  press B and choose DOWNLOAD to bring your pet back, as on the real toy.
+
+<br>
+
+# TamaNest 1.5.0
+
+## Haven't reinstalled over USB since 1.4.0?
+
+1.4.0 changed how the device's memory is divided, and 1.5.0 needs the new layout. If you haven't reinstalled
+TamaNest over USB since 1.4.0 (for example, you updated to 1.4.0 over Wi-Fi or the SD card), please reinstall once
+from https://waviegotchi.github.io/TamaNest (INSTALL / UPDATE under your board, **without** selecting erase).
+Settings, saves and ROMs are kept. Until then, an update to 1.5.0 over Wi-Fi or the SD card is refused and TamaNest
+stays as it is.
+
+## New classic toys
+
+- **Tamagotchi Mini (2017)**, **Tamagotchi Connection V3**, **Tamagotchi Friends** and **Tamagotchi Tama-Go** in
+  CLASSIC TMGC (no figures or connecting to other toys yet).
+- **Digimon D-Tector (beta).** Walk with the device to count steps (motion sensor). Touch the left half of the screen
+  for the light sensor and the right half for the trigger. Steps are confirmed working; the light sensor and trigger
+  still need more testing, so please report how they behave.
+- Connection V3, Tama-Go and Friends use mameise's icons from Paramix Studio.
+
+## New
+
+- **SCREEN OFF** for classic toys (quick menu > EXTRAS): most classic toys never switch their screen off, so TamaNest
+  can do it after 1, 2 or 5 minutes without a button press (default 2 minutes, or NEVER). The game keeps running; any
+  button wakes the screen without acting in the game, and the screen also wakes when the toy beeps.
+- ABOUT & CREDITS has a page for the classic toys' emulators.
+
+## Good to know
+
+- **Battery:** the D-Tector and Tama-Go need more of the processor than the other classic toys, so they use the
+  battery noticeably faster while their screen is on (the D-Tector also keeps the motion sensor on to count steps).
+  The other classic toys are light on the battery. Battery improvements are planned.
+
+<br>
+
+# TamaNest 1.4.0
+
+## Please reinstall once
+
+TamaNest needs more room for the next updates, so 1.4.0 changes how the device's memory is divided. This needs **one
+reinstall over USB** from the installer page, https://waviegotchi.github.io/TamaNest (INSTALL / UPDATE under your
+board, **without** selecting erase). Settings, saves and ROMs are kept. Until then, TamaNest shows a reminder once
+after each update.
+
+- Until you reinstall, TamaNest keeps working, but later updates may not fit and will be refused.
+- After reinstalling, each ROM takes a little longer the first time you load it, while TamaNest copies it again.
+
+## New
+
+- **Tamagotchi Tamaotch.** Shake the device to play with the pet (the motion sensor is only on while the game asks
+  for it), or press A and C together.
+- **Tamagotchi Yasashii.** Its six lamp buttons sit in the border above and below the game and light up like the
+  toy's. Tap them on the touch screen, or press A to move a cursor to a button and hold A to press it. B and C are the
+  toy's select and cancel. Skins can give the buttons your own pictures (`buttons.png`, see the README).
+- Classic toys without a skin now have the same faint shadow under the LCD dots as with a skin.
+
+## Fixes
+
+- AMOLED 2.16: the gap around the game is now a very dark shade of the shell instead of black. This makes the faint
+  lighter lines from its corners to the screen edge much less visible.
+
+<br>
+
+Update from the device (SETTINGS > UPDATE > CHECK ONLINE), from the SD card, or with the installer page. Updates only
+install the version for your board.
+
+# TamaNest 1.3.1
+
+## Fixes
+
+- Meets/On/Some: CONNECTION > APP (VISIT / DOWNLOAD with MixingMeets or WebMeets) could make TamaNest switch off.
+  1.3.0 left too little memory free for Bluetooth; that is fixed.
+- Classic toys: Angel, Morino, Umino, Genjintchi and Mothra showed the wrong icon for some menu items (for example
+  Umino's food icon opened the status screen). Each toy now shows its icons in its own order.
+- The shell colour picker no longer looks frozen when the game switches its screen off while you choose (P's does
+  this after about 30 seconds). The game's picture stays while you pick, for up to 5 minutes.
+- MyMeets: TamaNest now shows up to the app more often while it searches, which should help the Windows app find it.
+
+<br>
+
+Update from the device (SETTINGS > UPDATE > CHECK ONLINE), from the SD card, or with the installer page. Updates only
+install the version for your board.
+
+# TamaNest 1.3.0
+
+## New
+
+- **Classic toys.** A new CLASSIC TMGC menu for the original toys: Tamagotchi P1, P1 (Japan), P2, Angel, Morino,
+  Umino, Genjintchi and Mothra, and Digimon V1 (English and Japanese), V2, V3 and V4. Put the ROM files in `roms/`
+  as usual. The LCD is drawn dot by dot with icons of TamaNest's own design, the toy's clock follows the device's
+  clock, and saves and daily backups work as for the colour toys. Angel, Morino, Umino and Genjintchi: press A and C
+  together for the toy's fourth input.
+- **Skins.** Give a game your own pictures in `skins/<game>/`: `shell.png` for the border, and for the classic toys
+  `screen.png` (shown behind the LCD) and `icons.png`. TamaNest doesn't come with any skins; see the README.
+- **Menu colour.** SETTINGS > SCREEN > THEME: green, mint, sea glass, blue, lavender, pastel pink, pink, berry, amber
+  or grey.
+
+## Fixes
+
+- No more flash of the old picture when TamaNest starts.
+- If a ROM can't be loaded, the screen now says why (for example file not found or not enough memory).
+
+## Known issues
+
+- The Meets can slow down a little in busy scenes.
+- Meets/On/Some: after adding a room through DLC while it is on screen, part of the old room can stay until the
+  game draws the screen again.
+- Plus Color: the arcade games run a bit too fast.
+- 4U and 4U+ can still lag briefly after fast button presses.
+- P's: the catch game can sometimes slow down for a few seconds.
+
+## Thanks
+
+- A big thank you to **Rurounik**, who brought the classic toys to TamaNest, and before that designed the MyMeets
+  Bluetooth bridge, ported TamaNest to the LCD 1.54 and shared many Meets/On speed-up ideas. ABOUT & CREDITS now has
+  a page for them.
+
+<br>
+
+Update from the device (SETTINGS > UPDATE > CHECK ONLINE), from the SD card, or with the installer page. Updates only
+install the version for your board.
+
+# TamaNest 1.2.0
+
+## New
+
+- **Tamagotchi Meets and Some.** The Japanese Meets (tested with Magic) and the Korean Some (tested with Fairy) now
+  play, with the same features as the On. As they are new, they show a short note the first
+  time you open them.
+- **Status bars, EZTOOLS and DLC for the Meets/On/Some.** Hunger and happiness beside the game (hidden while
+  the pet is out), EZGOTCHI / EZCARE in the quick menu, and DLC from `dlc/ON/` (food, items, accessories and rooms;
+  a new room replaces the current one; tested on the On).
+- **Status bars and EZTOOLS for iD, iD Lovely Melody and Hexagontchi.** The bars now also hide while the pet is out
+  in these, and in iD L 15th Anniversary, Princess Spacy and 4U.
+- **DLC for iD L 15th Anniversary and Princess Spacy** (from `dlc/IDL/`).
+- **Shell colours** (quick menu > EXTRAS > SHELL), chosen per game: AUTO (the toy's own colour), OFF or one of 17
+  colours, changing live around the game. Add your own colours with a `shells.txt` file on the SD card (see the
+  README).
+- **ROM folders.** ROMs can sit in folders inside `roms/`. TamaNest offers once to sort them into one folder per toy
+  (SETTINGS > ROM FOLDERS: AUTO / OFF). Up to 64 ROMs.
+- **SAVE CHECK.** If you replace a ROM file with a different one under the same name, TamaNest notices, reads the
+  new file and asks before loading a save made with the old one.
+- **Buttons on the side** for one-handed play: SETTINGS > SCREEN > BUTTONS now also has LEFT and RIGHT.
+- 4U and 4U+: the happiness gauge fills with the toy's own rainbow colours.
+- LCD 1.54: new colour defaults (SATURATION 100 %, LCD SHADER on) and a better colour curve on the screen.
+
+## Fixes
+
+- Sounds in the colour toys (iD, iD L, P's, 4U, 4U+ ...) no longer stretch or rush when the game is briefly busy,
+  for example after pressing B.
+
+## Known issues
+
+- The Meets can slow down a little in busy scenes.
+- Meets/On/Some: after adding a room through DLC while it is on screen, part of the old room can stay until the
+  game draws the screen again.
+- Plus Color: the arcade games run a bit too fast.
+- 4U and 4U+ can still lag briefly after fast button presses.
+- P's: the catch game can sometimes slow down for a few seconds.
+
+<br>
+
+Update from the device (SETTINGS > UPDATE > CHECK ONLINE), from the SD card, or with the installer page. Updates only
+install the version for your board.
+
+# TamaNest 1.1.2
+
+## New
+
+- **Waveshare ESP32-S3-LCD-1.54 support.** TamaNest now also runs on the smaller 1.54" board. On the installer
+  page, press INSTALL / UPDATE under your board. Differences on the LCD 1.54:
+  - the game is drawn at 1.5 screen pixels per game pixel with softened edges (SIZE: NORMAL, LARGE, FULL);
+  - type Wi-Fi passwords with the buttons, or use SET UP WITH A PHONE;
+  - no clock chip of its own, so the clock stops while it is switched off: TamaNest remembers the time and asks at
+    the next start whether to continue from it, set it from the internet or by hand;
+  - the clock and battery sit in the screen's corners (the LCD 1.54's screen has square corners);
+  - SATURATION up to 120 % (default 110 %), LCD SHADER off by default;
+  - hold the middle key (PWR) for 5 seconds to save and switch off (it goes off when you let go).
+- The installer checks the device before installing and warns you if you picked the other board's version.
+- SETTINGS > UPDATE shows which board TamaNest was built for.
+- **Tamagotchi On and Meets save much faster.** The first-start PLEASE WAIT, egg hatching and other saves now take
+  a few seconds instead of over 20 (faster than the real toy).
+
+## Fixes
+
+- The Tamagotchi On no longer shows the "not tested yet" note when you start it.
+- The installer no longer crashes Chrome when an install is stopped.
+- The first notes of the Tamagotchi On / Meets start-up melody are no longer skipped.
+
+Thanks to **Rurounik** for findings from their own LCD 1.54 port.
+
+<br>
+
+Update from the device (SETTINGS > UPDATE > CHECK ONLINE), from the SD card, or with the installer page. Updates only
+install the version for your board.
+
 # TamaNest 1.1.1
 
 ## Fixes

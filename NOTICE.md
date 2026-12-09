@@ -31,11 +31,46 @@ Parts of TamaNest are based on the work of other people. Their copyright and lic
   the firmware's polling, flash and delay loops (`t18cpu.c`), reading the ROM from TamaNest's ROM store, and the
   ESP32-S3 host (`main/t18_game.c`, `main/t18_ble.c`).
 
+## Classic core (`main/classic`)
+
+- **E0C6200 interpreter** (`main/classic/epson6200.h`) by **Rurounik** (TamaNest contribution of 2026-12-06, GNU GPL
+  version 3), used unchanged (their newer version of 2026-12-08, with the link pin for battles and a buzzer fix): the
+  CPU and peripherals of the Epson E0C6200 family for the classic Tamagotchi and Digimon toys, based on
+  **BrickEmuPy** by azya52 (https://github.com/azya52/BrickEmuPy, `E0C6200.py`, CC0 1.0).
+- **Digimon battles** (`main/classic/classic_dm_link.h`) by **Rurounik**, used unchanged: two E0C6200 cores wired
+  together on the toys' link pin. The opponents (`classic_dm_opponents.h`) are not shipped: TamaNest makes them at
+  run time from the player's own Digimon ROMs, following Rurounik's set-up.
+- **Classic sound profiles** (`main/classic/classic_audio.h`, the AUDIO setting's FILTERED and ENHANCED) and **Friends
+  Bump** (`main/classic/t7/friends_bump.h`) by **Rurounik**, used with the changes noted at the top of each file.
+- **GPL191X interpreter** (`main/classic/mini191x.c`, `.h`) by **Rurounik** (TamaNest contribution, GNU GPL version 3),
+  used unchanged (their newer version of 2026-12-08, with the D-Tector's step timer and Wave inputs): the General
+  Plus GPL191X of the Tamagotchi Mini (2017) and the Digimon D-Tector, based on
+  BrickEmuPy's GPL191X model by azya52 (CC0 1.0).
+- **Connection V3 core** (`main/classic/v3`) from **Paramix Studio** (V3Emu) by mameise, GNU GPL version 3 or later,
+  used unchanged: the Sunplus SPLB32 and its EEPROM, ported by mameise from BrickEmuPy's `SPLB32.py` and
+  `HT24LC08.py` by azya52 (CC0 1.0).
+- **Tama-Go / Friends core** (`main/classic/t7`) from **Paramix Studio** (T7Emu) by mameise, GNU GPL version 3 or later,
+  with one fix by TamaNest (a save now keeps the CPU's flags, `t7.c` / `t7_cpu.c`, marked "TamaNest 2026-12-07") and
+  Rurounik's hooks for Tama-Go figures and Friends Bump (`t7_memory.c`, `t7_run.inc`, marked): a C port of the JavaScript emulator **tamago** by asterick (https://github.com/asterick/tamago,
+  declared under the BSD licence; the notes in the source files stay). Built with Paramix's own ESP32 options. The
+  adapter that runs it without the Paradise's file system (`tn_t7_port.c`, `.h`, `tn_6502_api.h`) is by **Rurounik**.
+- **Icons of the Connection V3, Tama-Go and Friends** (`main/classic/paramix_icons.h`): the 20x20 icons drawn by
+  mameise for Paramix Studio, GNU GPL version 3 or later, used unchanged.
+- TamaNest's own: the glue and picture (`main/classic_game.c`), the icon art of the other classic toys
+  (`main/classic/classic_icons.h`) and skins.
+
 ## Contributions
 
-- **Rurounik** (TamaNest contribution of 2026-12-03, GNU GPL version 3): the design of the MyMeets Bluetooth bridge
+- **Rurounik**: the classic toys (CLASSIC TMGC: the E0C6200 and GPL191X cores and the T7 adapter above, ROM list and
+  key mapping from their 2026-12-06 handoff, and the D-Tector's inputs: the step detector, followed in TamaNest's own
+  `main/main.c`, and the light sensor / trigger on the two halves of the touch screen), their 2026-12-08 handover
+  (Digimon battles, Tama-Go figures, Friends Bump, the classic sound profiles and palette sets, case taps, the
+  Connection V3 restart that keeps the pet, and the Meets/On drawing improvements that TamaNest followed in
+  `components/t18_core/t18hle.c`), and (TamaNest contribution of 2026-12-03, GNU GPL version 3): the design of the MyMeets Bluetooth bridge
   (a NimBLE peripheral "TMGC_meets", followed in TamaNest's own `main/t18_ble.c`), the button queue for Meets/On, the
-  radio-module delay loops and the location of the flash byte loop that TamaNest runs natively (`t18cpu.c`).
+  radio-module delay loops and the location of the flash byte loop that TamaNest runs natively (`t18cpu.c`), and for
+  the Waveshare ESP32-S3-LCD-1.54: the pin map (checked against Waveshare's examples) and keeping the LCD's pins
+  set up during light sleep (`bsp/esp32_s3_touch_lcd_1_54`).
 
 ## Fonts
 
@@ -46,6 +81,8 @@ Parts of TamaNest are based on the work of other people. Their copyright and lic
 ## Other components
 
 - **Board support** for the Waveshare ESP32-S3-Touch-AMOLED-2.16, Waveshare, Apache License 2.0 (`bsp/`, with changes listed in `bsp/README.md`).
+- **Board support** for the Waveshare ESP32-S3-LCD-1.54 (`bsp/esp32_s3_touch_lcd_1_54`): written for TamaNest, Apache
+  License 2.0, with pins and panel set-up from Waveshare's examples (github.com/waveshareteam/ESP32-S3-Touch-LCD-1.54).
 - **ESP-IDF**, **esp_tinyusb**, **esp_lvgl_adapter** and other Espressif components, Apache License 2.0.
 - **LVGL**, MIT License, including Project Nayuki's **QR Code generator** library (MIT License), used for the QR
   codes on the Wi-Fi screens.

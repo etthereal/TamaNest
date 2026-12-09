@@ -22,6 +22,12 @@
 #include "esp_memory_utils.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "sdkconfig.h"
+#include "esp_log.h"
+#if CONFIG_ESP_SYSTEM_MEMPROT
+#include "esp_memprot.h"
+#include "esp_private/esp_memprot_internal.h"
+#endif
 
 typedef struct {                 /* shared with the generated code (offsets fixed) */
     uint32_t fnz, fc, fv;        /* 0 4 8 */
@@ -121,7 +127,24 @@ uint32_t t18_xj_blocks, t18_xj_runs, t18_xj_flushes, t18_xj_fail, t18_xj_changed
 #define XJ_PHBITS 14
 #define XJ_PHN (1u << XJ_PHBITS)   /* constant pool index slots (more than any piece's pool) */
 static uint8_t *xj_given; static uint32_t xj_given_n; static int xj_ext, xj_given_ext;
-void t18_xjit_set_cache(void *mem, uint32_t bytes) { xj_given = mem; xj_given_n = bytes & ~3u; xj_given_ext = 0; }
+/* MEMORY PROTECTION (2026-12-05, owner): the chip's memory protection stays on; it forbids running code from the upper
+ * internal RAM (IRAM0 area 3, above the code/data split line), where the translator writes its code. That one rule is
+ * opened while the translator has its code memory (a Meets/On game) and closed again when it gives it back. Needs
+ * CONFIG_ESP_SYSTEM_MEMPROT_PMS_LOCK off (else the rules are fixed at start-up). */
+int t18_ram_code_open;
+static void xj_ram_exec(int on)
+{
+#if CONFIG_ESP_SYSTEM_MEMPROT
+    if (t18_ram_code_open == on) return;
+    esp_err_t e = esp_mprot_set_pms_area(MEMPROT_PMS_AREA_IRAM0_3, on ? (MEMPROT_OP_READ | MEMPROT_OP_EXEC) : MEMPROT_OP_NONE, DEFAULT_CPU_NUM);
+    if (e == ESP_OK) t18_ram_code_open = on;
+    ESP_LOGI("t18", "Memory protection: running code from RAM %s%s", on ? "allowed (Meets/On translator)" : "blocked again",
+             e == ESP_OK ? "" : " - FAILED");
+#else
+    (void)on;
+#endif
+}
+void t18_xjit_set_cache(void *mem, uint32_t bytes) { xj_given = mem; xj_given_n = bytes & ~3u; xj_given_ext = 0; if (mem) xj_ram_exec(1); }
 /* 2026-12-03: more internal RAM pieces for translated code (the owner's session needed ~113 KB, one block holds ~57 KB).
  * Each piece has its own constant pool and shared routines; when one is full the next is used; when all are full, all
  * are emptied. Links between pieces only where a J reaches (128 KB). */
@@ -196,7 +219,7 @@ static int xj_init(void)
 }
 void t18_xjit_reset(void) { if (xj_tab) xj_flush(); xj_hot = xj_hot_base; }
 uint32_t t18_xjit_hot(void) { return xj_hot; }
-void t18_xjit_free(void) { xj_glf_i = 0; xj_dclear(); xj_dtab = 0; heap_caps_free(xj_tab); if (xj_nreg && xj_reg[0].d != xj_given) heap_caps_free(xj_reg[0].d); xj_tab = 0; xj_d = 0; xj_i = 0; xj_given = 0; xj_nreg = 0; xj_nextra = 0; xj_cur = 0; xj_npsr = 0; xj_nlk = 0; xj_stops[0] = xj_stops[1] = xj_stops[2] = 0; }
+void t18_xjit_free(void) { xj_ram_exec(0); xj_glf_i = 0; xj_dclear(); xj_dtab = 0; heap_caps_free(xj_tab); if (xj_nreg && xj_reg[0].d != xj_given) heap_caps_free(xj_reg[0].d); xj_tab = 0; xj_d = 0; xj_i = 0; xj_given = 0; xj_nreg = 0; xj_nextra = 0; xj_cur = 0; xj_npsr = 0; xj_nlk = 0; xj_stops[0] = xj_stops[1] = xj_stops[2] = 0; }
 /* the game ended: give back EVERYTHING the translator kept in PSRAM, so the memory is in one piece again for the next
  * game (a 4 MB colour ROM needs one unbroken 4 MB block - owner 2026-12-05: CANNOT LOAD ROM after a Meets/On game) */
 void t18_xjit_release(void)

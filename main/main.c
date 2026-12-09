@@ -15,6 +15,8 @@
 #include <dirent.h>
 #include <ctype.h>
 #include "t18_game.h"
+#include "classic_game.h"
+#include "skin_img.h"
 #include "t18_ble.h"
 #include <strings.h>
 #include <unistd.h>
@@ -25,6 +27,10 @@
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "esp_memory_utils.h"
+#if CONFIG_ESP_SYSTEM_MEMPROT
+#include "esp_memprot.h"
+#include "esp_private/esp_memprot_internal.h"
+#endif
 #include "esp_partition.h"
 #include "driver/gpio.h"
 #include "esp_rom_sys.h"
@@ -33,6 +39,7 @@
 #include "lvgl.h"
 #include "bsp/esp-bsp.h"
 #include "bsp/display.h"
+#include "motion.h"
 #include "driver/i2c_master.h"
 #include "driver/usb_serial_jtag.h"
 #include <sys/stat.h>
@@ -99,12 +106,21 @@ static const char *TAG = "TamaNest";
 #ifndef TL_RAMDUMP
 #define TL_RAMDUMP 0   /* 1 = print RAM when a save loads, 2 = also run the midnight test, 3 = RAM snapshot when the quick menu opens (SNAPSHOT items) */
 #endif
+#ifndef TL_AUTOSAV
+#define TL_AUTOSAV 0                               /* (dev) 1 = extra saves every 15 s to saves/<rom>_auto_N.sav */
+#endif
 #ifndef TL_AUTOTEST
 #define TL_AUTOTEST 0
+#endif
+#ifndef TL_MENUSHOT
+#define TL_MENUSHOT 0   /* -DTAMANEST_MENUSHOT=1: README screenshots of the menus (see menushot_poll) */
 #endif
 static volatile bool s_autotest, s_autotest_noscreen;   /* (TL_AUTOTEST) */
 #ifndef TL_T18BENCH             /* T18 (Meets/On) speed test at start-up: idf.py -DTAMANEST_T18BENCH=1 (ROM in SD:/t18/) */
 #define TL_T18BENCH 0
+#endif
+#ifndef TL_MPTEST               /* one-time memory protection test: idf.py -DTAMANEST_MPTEST=1 (main/CMakeLists.txt) */
+#define TL_MPTEST 0
 #endif
 #ifndef TL_DEVLOG               /* developer builds: idf.py -DTAMANEST_DEV=1 (main/CMakeLists.txt) */
 #define TL_DEVLOG 0    /* 1 = developer logs: battery diary + power locks + games' flash saves on the SD card (printed at start-up), press traces */
@@ -121,17 +137,19 @@ static volatile bool s_autotest, s_autotest_noscreen;   /* (TL_AUTOTEST) */
 static int s_brightness = 40;                     /* screen brightness in percent (10..100) */
 #if CONFIG_TAMANEST_BOARD_LCD154
 #define SAT_MAX 120
-static int s_colour = 120;                        /* (1.54 LCD is paler than the AMOLED: 120% default and maximum, owner 2026-12-05) */
+static int s_colour = 100;                        /* (1.54 LCD: maximum 120%; default 100% since 2026-12-06, owner) */
 #else
 #define SAT_MAX 100
 static int s_colour = 80;                         /* game colour strength (saturation) in percent, 50..100 */
 #endif
 static uint16_t *s_col_lut;                       /* RGB565 -> softened RGB565 (PSRAM, 128 KB), NULL = off */
 #if CONFIG_TAMANEST_BOARD_LCD154
-static bool s_lcd_look = false;                   /* (off by default on the 1.54) */
+static bool s_lcd_look = true;                    /* (1.54: on by default since 2026-12-06, owner) */
 #else
 static bool s_lcd_look = true;                    /* LCD SHADER setting */
 #endif
+static inline bool colour_fx_on(void) { return s_colour != 100 || s_lcd_look; }
+static volatile bool s_skin_hi_dirty;              /* classic screen picture: build it at the game's size again (shell / colours changed) */
 /* DISPLAY: 0 AUTHENTIC (big areas appear row by row, like the real LCD), 1 BALANCED (each finished area
  * at once), 2 SMOOTH (complete screens: after a big area changed, wait until the game is idle again;
  * small things like sprites are shown at once, so busy arcade games stay smooth) */
@@ -152,10 +170,31 @@ static void size_tables(void)
 static bool s_shell_on = false;
 static bool s_battery_on = false;
 static uint16_t s_shell_rom_col;                  /* this ROM's shell colour */
+static int s_shell_sel;                           /* this game's SHELL choice: 0 AUTO (s_shell_rom_col), 1 OFF, 2.. SHELLS[] then
+                                                   * the player's own colours (SD:/shells.txt); -1 = own colour s_shell_col no longer in the file */
+static uint16_t s_shell_col;
+static void shell_load(const char *filename);     /* (2026-12-06, issue #12) per-game shell colour */
+#include "classic/classic_audio.h"
+/* AUDIO (2026-12-08, Rurounik's sound modes): CL_AUDIO_ORIGINAL (TamaNest's square wave / Meets-On piezo model),
+ * CL_AUDIO_FILTERED, CL_AUDIO_ENHANCED (classic_audio.h). Per game in NVS settings "au<fnv of file name>", default
+ * ORIGINAL; loaded with the shell at game start, back to ORIGINAL when a game ends. */
+static volatile uint8_t s_audio_mode;
+static void skin_shell_free(void);                 /* (2026-12-06) players' own pictures, SD:/skins */
+static void skin_shell_prepare(const char *filename);
+static void skin_classic_load(const char *filename);
+static void cpal_load(const char *filename);        /* (2026-12-08) classic PALETTE, per game */
+static void skin_classic_free(void);
+static bool s_touch_game;                          /* a game uses the touch screen (Yasashii's buttons) */
+static void touch_enable(bool on);
+static bool touch_panel(int *px, int *py);
+static void pad_reset(void);
+static volatile bool s_pad_redraw;                /* Yasashii's buttons must be drawn again (display task) */
+static void pad_border_draw(void);
 static int s_loader = 1;                           /* loading animation: 0 ROLL (end over end), 1 SPIN (default, owner 2026-11-23); NVS settings/loader */
 static int s_menu_bar = 2;                         /* launcher top bar: 0 plain, 1 light band, 2 dark band (default), 3 light band + line,
                                                     * 4 mid band with light text, 5 a line only */
 static int s_rom_order;                            /* ROM list: 0 oldest first (default), 1 newest first, 2 A-Z */
+static int s_rom_sort;                             /* ROM FOLDERS: 0 not asked yet, 1 AUTO (sort loose ROMs into folders), 2 OFF */
 static const bool s_heart_out = false;             /* status bars: heart inside the 4-bowl height (IN, owner's pick 2026-11-22) */
 static bool s_bars_on = false;                     /* STATUS BARS: hunger bowls left, happiness gauge right (Plus Color) */
 static volatile bool s_bars_redraw;
@@ -167,12 +206,12 @@ static bool s_date_plus;                          /* the running game is Plus Co
 static uint32_t s_pet_shift;                       /* Hexagontchi: its pet block (save 0x84128) and date copy (0x84173) sit 4 bytes
                                                     * later than Plus Color's (0x84124 / 0x8416f) - from its save and date code */
 static volatile int s_bar_hunger = -1, s_bar_happy = -1, s_bar_loc = -1;
-static volatile int s_bar_game;                    /* status bars for: 0 none, 1 Plus Color, 2 P's, 3 iD L */
-static volatile bool s_bar_4u_fan;                 /* 4U (not 4U+): its happiness fan is green -> cyan -> blue (2026-11-25) */
+static volatile int s_bar_game;                    /* status bars for: 0 none, 1 Plus Color, 2 P's, 3 iD L, 4 4U/4U+, 5 Meets/On */
 static volatile bool s_bars_wait_frame;            /* home <-> away: switch the bars with the first big screen update */
 static volatile int s_bars_shown_loc = 0;          /* the location the bars currently follow (1 = away: hidden) */
 static int64_t s_bars_wait_since;
-static bool s_game_clock = false;                  /* GAME CLOCK: time in the top-left border during play */
+static bool s_game_clock = true;                  /* GAME CLOCK: time in the top-left border during play */
+static bool s_gclock_sk, s_bat_sk;                 /* the same two while a shell picture is used (default off: they cover the art) */
 static volatile bool s_fast_menus = true;          /* FAST MENUS (Meets / On, EXTRAS in a game): the game's CPU up to 4x faster than the toy's
                                                     * while the ESP has room - menu pages are drawn by the CPU and open sooner */
 static volatile bool s_clock_redraw;
@@ -187,7 +226,17 @@ static volatile int64_t s_ui_poke;                 /* last touch on the screen (
 static bool s_sd_ok;                               /* the SD card mounted (FAT32) */
 static esp_err_t s_sd_err;                         /* why not: ESP_FAIL = a card that is not FAT32, else no card */
 static bool s_game_restored;                       /* the running game came from a save (not a fresh start) */                 /* USB DRIVE mode: the computer owns the SD card - no SD writes, no menu sleep */
-static bool s_flip = false;                        /* BUTTONS (default BOTTOM, owner 2026-11-22): false = buttons on top, true = bottom (screen turned 180) */
+/* BUTTONS: where the three keys are when the picture is upright (default BOTTOM, owner 2026-11-22; LEFT / RIGHT for
+ * one-handed play added 2026-12-05 after a player's request). NVS settings/flip keeps the old 0 = top, 1 = bottom. */
+enum { OR_TOP, OR_BOTTOM, OR_LEFT, OR_RIGHT };
+static int s_flip = OR_TOP;
+/* raw key bits (A = GPIO left key with the buttons on top) -> A B C in reading order: left to right, or top to bottom
+ * on a side. Buttons at the bottom or on the left: the left key with the buttons on top is now on the far end. */
+static inline uint8_t key_orient(uint8_t raw)
+{
+    if (s_flip == OR_BOTTOM || s_flip == OR_LEFT) raw = (uint8_t)((raw & 2) | ((raw & 1) << 2) | ((raw & 4) >> 2));
+    return raw;
+}
 static volatile bool s_vlcd_direct;               /* menus drawn straight to the panel (quick menu over a running game) */
 static uint16_t *s_grid_lut;                      /* same, for the gaps between LCD pixels */
 static volatile int s_sound = 50;                  /* percent (OFF/10/25/50/75/100); default 50 (owner 2026-11-22) */
@@ -238,24 +287,33 @@ static volatile bool s_chime_req;                  /* play the Tamagotchi "selec
 #define IC_KDEL     "\x88"   /* keyboard: delete */
 #define IC_KEYE     "\x89"   /* keyboard: show / hide the password */
 #define IC_XFER     "\x8a"   /* FILE TRANSFER: up and down arrows (owner 2026-11-24) */
+#define IC_PLAY     "\x8b"   /* SET THE TIME?: CONTINUE FROM / KEEP (play arrow, owner 2026-12-05) */
+#define IC_LATER    "\x8c"   /* SET THE TIME?: LATER (hourglass, owner 2026-12-05) */
+#define IC_FOLDER   "\x8d"   /* SETTINGS > ROM FOLDERS (2026-12-06) */
+#define IC_CLASSIC  "\x8f"   /* CLASSIC TMGC: a round pet face (2026-12-07; was an egg toy on a keychain ring) */
+#define IC_THEME    "\x8e"   /* SETTINGS > SCREEN > MENU COLOUR: paint palette (2026-12-06) */
+#define IC_AUDIO    "\x90"   /* quick menu > AUDIO: two beamed notes (2026-12-08) */
+#define IC_PALETTE  "\x91"   /* quick menu > PALETTE (classics): paint brush (2026-12-08) */
 #define IC_LOADING  "\x80"   /* loading animation: egg over a progress bar (characters from 128 on are icons too) */
 #define VL 160                                          /* virtual LCD for menus: 160x160, scaled 3x */
 
 #define RGB565(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
 
-/* Menu palette (green LCD). Index: 0 background, 1 faded text, 2 dark text/lines, 3 highlight bar. */
-static const uint16_t PAL[4] = {
+/* Menu palette (green LCD). Index: 0 background, 1 faded text, 2 dark text/lines, 3 highlight bar.
+ * MENU COLOUR themes (2026-12-06, player request) replace these four and the three menu-coloured extras (XYEAR,
+ * XSHINE, XSPOTSH) - see THEMES[] / theme_apply(). */
+static uint16_t PAL[4] = {
     RGB565(0xA8, 0xD4, 0x7C),
     RGB565(0x80, 0xA8, 0x62),
     RGB565(0x1C, 0x2A, 0x14),
     RGB565(0x8E, 0xBA, 0x68),
 };
-/* Same colours, slightly darker: the thin gaps between LCD pixels */
-static uint16_t PAL_GRID[4];
+/* Same colours, slightly darker: the thin gaps between LCD pixels (PAL_GRID, defined with the themes below) */
 /* Extra colours for the virtual LCD (indices 4..): full-colour screens such as the low-battery screen.
  * They go through the same SATURATION / LCD SHADER tables as the games. */
-enum { XN = 4, XW, XY, XLY, XDY, XPK, XBL, XLB, XRD, XGR, XLG, XOR, XCY, XST, XTN, XCE, XGN, XYEAR, XSHINE, XSPOTSH, XPAL_END };
-static const uint16_t XPAL[XPAL_END - 4] = {
+enum { XN = 4, XW, XY, XLY, XDY, XPK, XBL, XLB, XRD, XGR, XLG, XOR, XCY, XST, XTN, XCE, XGN, XYEAR, XSHINE, XSPOTSH,
+       XSW0, XCP0 = XSW0 + 64, XPAL_END = XCP0 + 4 };   /* (classic PALETTE: 64 swatches, 4 custom tones) */
+static uint16_t XPAL[XPAL_END - 4] = {
     RGB565(0, 0, 98), RGB565(255, 255, 255), RGB565(255, 226, 60), RGB565(255, 248, 170), RGB565(236, 170, 20),
     RGB565(255, 150, 190), RGB565(90, 170, 255), RGB565(200, 230, 255), RGB565(255, 70, 70), RGB565(150, 150, 160),
     RGB565(210, 210, 220), RGB565(255, 150, 30), RGB565(120, 220, 230), RGB565(255, 194, 255), RGB565(255, 230, 140),
@@ -263,6 +321,47 @@ static const uint16_t XPAL[XPAL_END - 4] = {
     RGB565(0x46, 0x5e, 0x34),                      /* XYEAR: mid-dark menu green (year on the highlighted row) */
     RGB565(0xD2, 0xEC, 0xB0),                      /* XSHINE: loading egg's shine (lighter than the menu's lightest green) */
     RGB565(0x70, 0x96, 0x56) };                    /* XSPOTSH: loading egg's spots in its shadow */
+/* MENU COLOUR themes: background, faded, dark text, highlight bar, then XYEAR, XSHINE, XSPOTSH. Each keeps the green's
+ * brightness steps (light background, mid shades, near-black text) so every screen stays readable. Listed in colour order
+ * (greens, blues, purples, pinks light to dark, warm, neutral). NVS settings/themename stores the NAME, so themes can be
+ * reordered or added anywhere; renaming one resets players who chose it to GREEN. */
+typedef struct { const char *n; uint16_t c[7]; } MenuTheme;
+static const MenuTheme THEMES[] = {
+    { "GREEN",    { RGB565(0xA8, 0xD4, 0x7C), RGB565(0x80, 0xA8, 0x62), RGB565(0x1C, 0x2A, 0x14), RGB565(0x8E, 0xBA, 0x68),
+                    RGB565(0x46, 0x5E, 0x34), RGB565(0xD2, 0xEC, 0xB0), RGB565(0x70, 0x96, 0x56) } },
+    { "MINT",     { RGB565(0xB4, 0xE6, 0xCC), RGB565(0x86, 0xBA, 0xA0), RGB565(0x12, 0x34, 0x26), RGB565(0x9C, 0xD4, 0xB8),
+                    RGB565(0x3E, 0x6E, 0x58), RGB565(0xDC, 0xF6, 0xE8), RGB565(0x74, 0xA8, 0x8E) } },
+    { "SEA GLASS", { RGB565(0x9E, 0xDC, 0xD0), RGB565(0x72, 0xAE, 0xA2), RGB565(0x0E, 0x30, 0x2C), RGB565(0x86, 0xCA, 0xBC),
+                    RGB565(0x34, 0x66, 0x5E), RGB565(0xCE, 0xF0, 0xEA), RGB565(0x60, 0x9C, 0x90) } },
+    { "BLUE",     { RGB565(0x9C, 0xC8, 0xE8), RGB565(0x74, 0x9E, 0xC2), RGB565(0x10, 0x22, 0x3A), RGB565(0x84, 0xB2, 0xD8),
+                    RGB565(0x34, 0x52, 0x74), RGB565(0xCC, 0xE4, 0xF6), RGB565(0x62, 0x8C, 0xB0) } },
+    { "LAVENDER", { RGB565(0xC8, 0xB8, 0xEC), RGB565(0x9C, 0x8C, 0xC6), RGB565(0x26, 0x18, 0x42), RGB565(0xB4, 0xA2, 0xDE),
+                    RGB565(0x56, 0x46, 0x80), RGB565(0xE4, 0xDA, 0xF8), RGB565(0x8A, 0x78, 0xB8) } },
+    { "PASTEL PINK", { RGB565(0xF8, 0xD4, 0xE0), RGB565(0xD4, 0xA4, 0xB6), RGB565(0x46, 0x24, 0x32), RGB565(0xEC, 0xBC, 0xCE),
+                    RGB565(0x86, 0x52, 0x66), RGB565(0xFC, 0xEA, 0xF0), RGB565(0xC0, 0x8E, 0xA2) } },
+    { "PINK",     { RGB565(0xF2, 0xB6, 0xCC), RGB565(0xC8, 0x88, 0xA2), RGB565(0x3A, 0x14, 0x26), RGB565(0xE0, 0x9C, 0xB8),
+                    RGB565(0x7A, 0x3A, 0x56), RGB565(0xFA, 0xDA, 0xE6), RGB565(0xB0, 0x70, 0x8A) } },
+    { "BERRY",    { RGB565(0xE2, 0x9A, 0xB6), RGB565(0xB6, 0x6C, 0x8A), RGB565(0x3E, 0x0C, 0x20), RGB565(0xD0, 0x80, 0xA0),
+                    RGB565(0x7C, 0x2A, 0x4A), RGB565(0xF2, 0xC8, 0xD8), RGB565(0xA4, 0x5A, 0x78) } },
+    { "AMBER",    { RGB565(0xF0, 0xC8, 0x70), RGB565(0xC4, 0x9C, 0x4C), RGB565(0x3A, 0x24, 0x08), RGB565(0xE0, 0xB4, 0x5C),
+                    RGB565(0x7A, 0x56, 0x1C), RGB565(0xF8, 0xE4, 0xB0), RGB565(0xB4, 0x8A, 0x40) } },
+    { "GREY",     { RGB565(0xC4, 0xC8, 0xBC), RGB565(0x98, 0x9C, 0x90), RGB565(0x22, 0x24, 0x20), RGB565(0xB0, 0xB4, 0xA8),
+                    RGB565(0x52, 0x56, 0x4E), RGB565(0xE2, 0xE4, 0xDC), RGB565(0x88, 0x8C, 0x80) } },
+};
+#define THEME_N ((int)(sizeof THEMES / sizeof THEMES[0]))
+static int s_theme;
+static uint16_t PAL_GRID[4];
+static void theme_apply(void)
+{
+    if (s_theme < 0 || s_theme >= THEME_N) s_theme = 0;
+    const uint16_t *c = THEMES[s_theme].c;
+    for (int i = 0; i < 4; i++) {
+        PAL[i] = c[i];
+        uint32_t r = (c[i] >> 11) & 31, g = (c[i] >> 5) & 63, b = c[i] & 31;
+        PAL_GRID[i] = (uint16_t)(((r * 7 / 8) << 11) | ((g * 7 / 8) << 5) | (b * 7 / 8));
+    }
+    XPAL[XYEAR - 4] = c[4]; XPAL[XSHINE - 4] = c[5]; XPAL[XSPOTSH - 4] = c[6];
+}
 
 /* ------------------------------------------------------------------------------------------------ */
 /* State                                                                                             */
@@ -272,6 +371,13 @@ static Emu *s_emu = NULL;
 static Emu *s_emu_buf = NULL;
 static bool s_t18;                                 /* the running game is a Tamagotchi Meets / On (T18 core, t18_game.c); s_emu is NULL then */
 static volatile bool s_t18_scr_on;                 /* its screen is lit (emulator task) */
+static bool s_cls;                                 /* the running game is a classic (CLASSIC TMGC, classic_game.c); s_emu is NULL then */
+static volatile bool s_cls_scr_on;
+/* SCREEN OFF (classic toys; see cls_off_step) */
+static int s_cls_off_min = 2;
+static volatile bool s_cls_dark;                  /* blanked by SCREEN OFF (not by the game) */
+static int64_t s_cls_act;                         /* last button press / sound (ESP time) */
+static uint8_t s_cls_wake_hide;                   /* keys that woke the screen: hidden from the game until released */
 static bool s_emu_lent;                            /* emulator memory lent to Wi-Fi (phone setup) */   /* allocated once at boot, in fast internal RAM */
 static uint8_t *s_ovl_pool = NULL;
 static volatile bool s_emu_running = false;
@@ -353,8 +459,9 @@ static void rom_name_guess(const char *file, char *out, size_t n)   /* (fallback
  * of the 64 KB of code at that start (KNOWN_ROMS; add new dumps here). Unknown ROMs fall back to their family
  * and then to the file name. Everything per game (CPU profile, 4U NFC chip, name, year, shell colour, date
  * handling, status bars) follows the model. */
-typedef enum { M_UNKNOWN = 0, M_PLUS, M_HEXA, M_ID, M_IDL, M_PS, M_4U, M_4UP, M_IDM, M_IDL15, M_IDLSP, M_ON, M_MEETS } RomModel;
-typedef struct { RomModel m; int family; uint32_t fp, rv; bool known; } RomInfo;   /* family: 0 unknown, 1 Plus Color, 2 iD, 3 TG18 (Meets / On, T18 core) */
+typedef enum { M_UNKNOWN = 0, M_PLUS, M_HEXA, M_ID, M_IDL, M_PS, M_4U, M_4UP, M_IDM, M_IDL15, M_IDLSP, M_ON, M_MEETS, M_SOME } RomModel;
+typedef struct { RomModel m; int family; uint32_t fp, rv; bool known; } RomInfo;
+static void rom_path(char *out, size_t n, const char *file);   /* /sdcard/roms[/<folder>]/<file> (ROM folders, 2026-12-06) */   /* family: 0 unknown, 1 Plus Color, 2 iD, 3 TG18 (Meets / On, T18 core) */
 static const struct { RomModel m; const char *name, *year; } MODEL_INFO[] = {
     { M_UNKNOWN, "", "" },                { M_PLUS, "PLUS COLOR", "2008" },  { M_HEXA, "HEXAGONTCHI", "2009" },
     { M_ID, "TMGC iD", "2009" },          { M_IDL, "TMGC iDL", "2011" },     { M_PS, "TMGC P's", "2012" },
@@ -362,7 +469,8 @@ static const struct { RomModel m; const char *name, *year; } MODEL_INFO[] = {
     /* editions (grouped under their base model by rom_base) */
     { M_IDM, "iD LOVELY MELODY", "2010" }, { M_IDL15, "iDL 15TH ANNIV.", "2011" }, { M_IDLSP, "iDL PRINCESS SPACY", "2012" },
     /* Tamagotchi Meets (Japan 2018) / On (2019): TG18 firmware, T18 core (2026-11-26) */
-    { M_ON, "TMGC ON", "2019" },          { M_MEETS, "TMGC MEETS", "2018" } };
+    { M_ON, "TMGC ON", "2019" },          { M_MEETS, "TMGC MEETS", "2018" },
+    { M_SOME, "TMGC SOME", "2019" } };   /* (the Korean On, 2026-12-06) */
 /* Model by the game's reset vector (the first word of its vector table) - the same in every language and dump, so
  * translations are recognised too (2026-11-22; vectors from tamaemu's device map and Paramix Studio's tables). */
 static const struct { uint32_t rv; RomModel m; } RV_ROMS[] = {
@@ -391,7 +499,7 @@ static RomModel model_from_name(const char *file, int family)
 static void rom_identify(const char *file, RomInfo *ri)
 {
     memset(ri, 0, sizeof *ri);
-    char path[160]; snprintf(path, sizeof path, "/sdcard/roms/%s", file);
+    char path[160]; rom_path(path, sizeof path, file);
     FILE *f = fopen(path, "rb");
     if (f) {
         fseek(f, 0, SEEK_END); long size = ftell(f);
@@ -401,7 +509,7 @@ static void rom_identify(const char *file, RomInfo *ri)
         long code = -1;
         if (v0 == 0x49495053u && size == 0x800000) {      /* "SPII": a TG18 image (Meets / On); the name tells which */
             ri->family = 3; ri->known = true;
-            ri->m = name_has(file, "meets") || name_has(file, "_jp") ? M_MEETS : M_ON;
+            ri->m = name_has(file, "some") || name_has(file, "_ko") ? M_SOME : name_has(file, "meets") || name_has(file, "_jp") ? M_MEETS : M_ON;
         } else if ((v0 & 0xFFC00000u) == 0x00C00000u) { ri->family = 1; code = 0; }
         else if (size >= 0x800000 && (v4 & 0xFF000000u) == 0x02000000u) { ri->family = 2; code = 0x400000; }
         if (code >= 0) {
@@ -430,9 +538,9 @@ static void rom_identify(const char *file, RomInfo *ri)
     ESP_LOGI(TAG, "ROM %s: %s (%s layout, start %08lx, fingerprint %08lx%s)", file, MODEL_INFO[ri->m].name[0] ? MODEL_INFO[ri->m].name : "unknown model",
              ri->family == 1 ? "4 MB" : "8 MB", (unsigned long)ri->rv, (unsigned long)ri->fp, ri->known ? ", known" : ", not in the table");
 }
-#define MAX_ROMS_ID 32
+#define MAX_ROMS_ID 64
 static EXT_RAM_BSS_ATTR char s_ri_file[MAX_ROMS_ID][64];
-static RomInfo s_ri[MAX_ROMS_ID];
+static EXT_RAM_BSS_ATTR RomInfo s_ri[MAX_ROMS_ID];
 static int s_ri_n;
 static const RomInfo *rom_info(const char *file)          /* cached per file name */
 {
@@ -473,11 +581,11 @@ static void rom_display_name(const char *file, char *out, size_t n)
     const RomInfo *ri = rom_info(file);
     if (ri->m != M_UNKNOWN && (name_has(file, "export") || ends_with_ci(file, ".sav")))   /* an imported export (TamaNest, TamaEmu, Paramix) */
         snprintf(out, n, "%s EXP", MODEL_INFO[ri->m].name);
-    else if (ri->m == M_ON || ri->m == M_MEETS) {     /* the edition from the file name: ON MAGIC, MEETS SWEETS, ... */
+    else if (ri->m == M_ON || ri->m == M_MEETS || ri->m == M_SOME) {   /* the edition from the file name: ON MAGIC, MEETS SWEETS, SOME FAIRY ... */
         static const char *const ED[] = { "magic", "fairy", "wondergarden", "sanrio", "pastel", "sweets", "fantasy" };
         const char *ed = NULL;
         for (size_t i = 0; i < sizeof ED / sizeof ED[0]; i++) if (name_has(file, ED[i])) ed = ED[i];
-        if (ed) { snprintf(out, n, "%s %s", ri->m == M_ON ? "ON" : "MEETS", ed); for (char *q = out; *q; q++) *q = (char)toupper((unsigned char)*q); }
+        if (ed) { snprintf(out, n, "%s %s", ri->m == M_ON ? "ON" : ri->m == M_SOME ? "SOME" : "MEETS", ed); for (char *q = out; *q; q++) *q = (char)toupper((unsigned char)*q); }
         else snprintf(out, n, "%s", MODEL_INFO[ri->m].name);
     }
     else if (ri->m != M_UNKNOWN) snprintf(out, n, "%s", MODEL_INFO[ri->m].name);
@@ -513,7 +621,7 @@ static void vlcd_frame(int x, int y, int w, int h, uint8_t c)
 static void vlcd_text(int x, int y, const char *s, uint8_t c)
 {
     /* little icons for menu items (8x8), as control characters - see the IC_ names (2026-11-22) */
-    static const uint8_t ICONS[41][8] = {
+    static const uint8_t ICONS[48][8] = {
         { 0x18, 0x7E, 0x66, 0xC3, 0xC3, 0x66, 0x7E, 0x18 },   /* \x01 cog: ring with teeth, round hole */
         { 0x3C, 0x42, 0xBD, 0xA5, 0xBD, 0x81, 0x5A, 0x3C },   /* \x02 egg with a screen and a button */
         { 0x18, 0x42, 0x3C, 0xBD, 0xBD, 0x3C, 0x42, 0x18 },   /* \x03 brightness: sun */
@@ -555,11 +663,18 @@ static void vlcd_text(int x, int y, const char *s, uint8_t c)
         { 0x10, 0x30, 0x7F, 0xFF, 0x7F, 0x30, 0x10, 0x00 },   /* \x88 keyboard: delete (left arrow) */
         { 0x00, 0x3C, 0x42, 0x99, 0x99, 0x42, 0x3C, 0x00 },   /* \x89 keyboard: eye */
         { 0x20, 0x74, 0x24, 0x24, 0x24, 0x24, 0x2E, 0x04 },   /* \x8a file transfer: up and down arrows */
+        { 0x40, 0x60, 0x70, 0x78, 0x78, 0x70, 0x60, 0x40 },   /* \x8b play arrow: continue / keep the time */
+        { 0xFF, 0x42, 0x24, 0x18, 0x18, 0x24, 0x7E, 0xFF },   /* \x8c hourglass: later (sand at the bottom) */
+        { 0x00, 0x70, 0x88, 0xFF, 0x81, 0x81, 0x81, 0xFF },   /* \x8d folder: ROM FOLDERS */
+        { 0x3C, 0x7E, 0xDB, 0xFF, 0xF9, 0xF1, 0x7E, 0x3C },   /* \x8e paint palette: MENU COLOUR */
+        { 0x00, 0x3C, 0x42, 0xA5, 0x81, 0x99, 0x42, 0x3C },   /* \x8f CLASSIC TMGC: round pet face (2026-12-07, owner's pick C) */
+        { 0x3F, 0x21, 0x21, 0x21, 0x63, 0xE7, 0x42, 0x00 },   /* \x90 AUDIO: two beamed notes */
+        { 0x03, 0x07, 0x0E, 0x1C, 0x68, 0xF0, 0xF0, 0xE0 },   /* \x91 PALETTE: paint brush */
     };
     for (; *s; s++, x += 8) {
         unsigned ch = (unsigned char)*s;
         const uint8_t *g;
-        int ic = ch >= 1 && ch < 10 ? (int)ch - 1 : ch >= 11 && ch < 13 ? (int)ch - 2 : ch >= 14 && ch < 32 ? (int)ch - 3 : ch == 127 ? 29 : ch == 128 ? 30 : ch == 129 ? 31 : ch == 130 ? 32 : ch == 131 ? 33 : ch == 132 ? 34 : ch == 133 ? 35 : ch >= 134 && ch <= 138 ? (int)ch - 98 : -1;
+        int ic = ch >= 1 && ch < 10 ? (int)ch - 1 : ch >= 11 && ch < 13 ? (int)ch - 2 : ch >= 14 && ch < 32 ? (int)ch - 3 : ch == 127 ? 29 : ch == 128 ? 30 : ch == 129 ? 31 : ch == 130 ? 32 : ch == 131 ? 33 : ch == 132 ? 34 : ch == 133 ? 35 : ch >= 134 && ch <= 145 ? (int)ch - 98 : -1;
         if (ic >= 0 && ic < (int)(sizeof ICONS / sizeof ICONS[0])) g = ICONS[ic];
         else { if (ch < 32 || ch > 127) ch = '?'; g = font_menu[ch - 32]; }
         for (int r = 0; r < 8; r++)
@@ -654,7 +769,7 @@ static void vlcd_present(void)
 {
     /* with LCD LOOK / COLOUR on, the menu goes through the same colour tables as the games */
     uint16_t pal[XPAL_END], grid[XPAL_END];
-    const bool fx = (s_colour != 100 || s_lcd_look) && s_col_lut && s_grid_lut;
+    const bool fx = colour_fx_on() && s_col_lut && s_grid_lut;
     for (int i = 0; i < 4; i++) {
         pal[i] = fx ? s_col_lut[PAL[i]] : PAL[i];
         grid[i] = fx && s_lcd_look ? s_grid_lut[PAL[i]] : fx ? s_col_lut[PAL_GRID[i]] : PAL_GRID[i];
@@ -665,7 +780,7 @@ static void vlcd_present(void)
         pal[i] = fx ? s_col_lut[c] : c;
         grid[i] = fx && s_lcd_look ? s_grid_lut[c] : fx ? s_col_lut[d] : d;
     }
-    if (s_vlcd_direct) { vlcd_panel_present(pal, grid); return; }
+    if (s_vlcd_direct) { vlcd_panel_present(pal, grid); if (s_boot_dark) { s_boot_dark = false; bsp_display_brightness_set(s_brightness); } return; }
     bsp_display_lock(-1);
    for (int y = 0; y < SCR_H; y++) {
         int vy = y * VL / SCR_H;
@@ -676,7 +791,16 @@ static void vlcd_present(void)
         }
     }
     screen_flush();
+#if TL_MENUSHOT
+    { extern int64_t s_mshot_t; s_mshot_t = esp_timer_get_time(); }
+#endif
+    if (s_boot_dark) lv_refr_now(NULL);           /* first frame: draw it now (normally LVGL's task draws it later) */
     bsp_display_unlock();
+    if (s_boot_dark) {                             /* first frame at start-up: let the last strip reach the panel, then light it */
+        vTaskDelay(pdMS_TO_TICKS(40));
+        s_boot_dark = false;
+        bsp_display_brightness_set(s_brightness);
+    }
 }
 
 /* ---- Game screen: drawn straight to the panel, bypassing LVGL ("dummy draw" mode of the LVGL adapter).
@@ -733,10 +857,10 @@ static void panel_fill_black(int x0, int y0, int x1, int y1)   /* [x0,x1) x [y0,
  * LCD LOOK: like a backlit colour LCD: black glows a little (cool dark grey), white is a touch dimmer and
  * warmer, and a faint darker line between the pixels (the LCD's pixel grid; s_grid_lut).
  * Two lookup tables of all 65536 colours, rebuilt when a setting changes. */
-static inline bool colour_fx_on(void) { return s_colour != 100 || s_lcd_look; }
 
 static void colour_lut_build(void)
 {
+    s_skin_hi_dirty = true;                        /* (the classic screen picture is kept with the tables applied) */
     if (!colour_fx_on()) return;
     if (!s_col_lut) s_col_lut = heap_caps_malloc(65536 * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
     if (!s_grid_lut) s_grid_lut = heap_caps_malloc(65536 * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
@@ -768,12 +892,47 @@ static void colour_lut_build(void)
  * In the launcher: percentage + icon in the LCD colours, top right of the virtual LCD. */
 #define BAT_VW 28                                 /* in-game icon size in icon pixels (3x3 on the panel) */
 #define BAT_VH 12
+#ifdef CONFIG_TAMANEST_BOARD_LCD154
+/* LCD 1.54: square corners, so the clock and battery sit near the corners (owner 2026-12-05): clock at x 4 (in line
+ * with the menu text), battery ending at x 156 of the 160-pixel menu screen */
+#define BAT_X 387                                 /* icon at 411 = menu LCD x 137 */
+#define CLK_VX 4                                  /* clock: menu LCD x */
+#else
 #define BAT_X 360                                 /* panel position of the area: bolt, then the icon at 384 = menu LCD x 128 */
+#define CLK_VX 13                                 /* clock: menu LCD x (clear of the AMOLED's rounded corners) */
+#endif
 #define BAT_Y 6                                   /* same place in menu and game (virtual LCD y 2) */
 static volatile int s_bat_pct = -2;               /* -2 = not read yet, -1 = no battery */
 static volatile bool s_bat_chg, s_bat_redraw;
 static bool s_lcd_off_shown;                      /* the game has switched its LCD off; the whole panel is dark */
 static uint16_t s_bezel_col;                      /* shell colour around the game, 0 = none */
+/* Skins (2026-12-06): a player's own shell picture, SD:/skins/<game>/shell.png (480x480 panel pixels, RGB565). Used
+ * while SHELL is AUTO (then called PICTURE); s_bezel_col is its average colour (clock / battery ink are shades of it). */
+static uint16_t *s_shell_img;
+static uint16_t s_shell_img_avg;
+static bool s_shell_pic;                           /* the picture is in use */
+static inline bool clock_shown(void) { return s_shell_pic ? s_gclock_sk : s_game_clock; }
+static inline bool battery_shown(void) { return s_shell_pic ? s_bat_sk : s_battery_on; }
+/* classics with a screen picture: drawn at the panel's resolution behind the dots (game_present) */
+static uint8_t *s_skin_scr_a480;                   /* its transparency (NULL: none): transparent parts show the shell */
+static uint16_t *s_skin_scr480, *s_skin_scr128;   /* the picture over the paper colour: 480x480 source, 128x128 (screenshots) */
+static uint16_t *s_skin_hl, *s_skin_ghl;           /* the same, ready for the panel: colour tables applied, byte-swapped */
+static uint16_t *s_skin_hi, *s_skin_hi_gh;         /* at the game's size on the panel: plain, and darkened (segments that are off) */
+static bool s_dev_icons_off;                       /* developer builds: quick menu SKIN ICONS OFF = our built-in icons */
+static uint8_t *s_skin_ic64;                       /* the 8 icons as coverage (0..255), 64x64 each (NULL: built-in icons) */
+static uint8_t *s_skin_icm;                        /* icon coverage at the game's size on the panel */
+static int s_skin_hi_n;
+static uint16_t *s_shell_raw; static uint8_t *s_shell_raw_a;   /* shell picture read during the loading screen */
+static inline uint16_t mixa565(uint16_t fg, uint16_t bg, int a)   /* a/255 of fg over bg */
+{
+    int r = ((fg >> 11) * a + (bg >> 11) * (255 - a)) / 255, g = (((fg >> 5) & 63) * a + ((bg >> 5) & 63) * (255 - a)) / 255;
+    int b = ((fg & 31) * a + (bg & 31) * (255 - a)) / 255;
+    return (uint16_t)(r << 11 | g << 5 | b);
+}
+static inline uint16_t shell_at(int x, int y)      /* the shell at panel x, y (native RGB565, before the colour tables) */
+{
+    return s_shell_pic && (unsigned)x < SCR_W && (unsigned)y < SCR_H ? s_shell_img[y * SCR_W + x] : s_bezel_col;
+}
 static int64_t s_bat_time;
 
 /* Battery diary (2026-11-21): every 5 minutes a line in /sdcard/batlog.csv - date/time from the board clock,
@@ -872,7 +1031,11 @@ static bool battery_update(void)
     if (s_bat_time && now - s_bat_time < 10000000) return false;
     s_bat_time = now;
     int pct; bool chg;
-    if (!battery_read(&pct, &chg) || (pct == s_bat_pct && chg == s_bat_chg)) return false;
+    if (!battery_read(&pct, &chg)) return false;
+#if TL_MENUSHOT
+    pct = 87; chg = false;                         /* README screenshots: the same values as the older pictures */
+#endif
+    if (pct == s_bat_pct && chg == s_bat_chg) return false;
     if (s_bat_pct == -2) ESP_LOGI(TAG, "Battery %d%%%s", pct, chg ? " (charging)" : "");
     s_bat_pct = pct; s_bat_chg = chg;
     return true;
@@ -915,10 +1078,10 @@ static void bat_icon(uint8_t *px, int stride, int pct, uint8_t o, uint8_t mono, 
 }
 
 static void battery_draw(void)  /* in game, from the display task */
-
 {
-return;
-    if (s_bat_pct == -2 || !s_battery_on || s_size_q != 12) return;
+    return;
+    if (s_bat_pct == -2 || !battery_shown() || s_size_q > 12) return;
+    if (s_cls && cls_pad_count()) return;          /* (Yasashii: its top buttons sit in the border) */
     static uint8_t px[BAT_VH][BAT_VW];
     memset(px, 0, sizeof px);
     bat_icon(&px[0][8], BAT_VW, s_bat_pct, 1, 0, (int)(esp_timer_get_time() / 500000));
@@ -947,6 +1110,7 @@ return;
         for (int x = 0; x < W; x++) {
             uint8_t i = px[y / 3][x / 3];
             uint16_t c = col[i];
+            if (!i && s_shell_pic) { c = shell_at(BAT_X + x, BAT_Y + y); if (fx) c = s_col_lut[c]; }   /* on the shell picture */
             if (i && fx) c = (grid && (x % 3 == 2 || y % 3 == 2)) ? s_grid_lut[c] : s_col_lut[c];
             *o++ = (uint16_t)((c >> 8) | (c << 8));
         }
@@ -988,6 +1152,8 @@ static int vlcd_small_digits(int x, int y, const char *s, uint8_t c, bool measur
 /* Release year of a ROM (by file name, like rom_display_name); "" if unknown. */
 static const char *rom_year(const char *file) { return MODEL_INFO[rom_info(file)->m].year; }
 static const char *const *s_list_right;           /* ROM list: small text at the right of each row (release year) */
+static int s_list_swatch;                          /* (classic PALETTE > CUSTOM) the first N rows get a colour sample */
+static bool s_list_swatch_two;                     /*   ... of XCP0 + 0 / + 3 (paper, ink) instead of XCP0 + row */
 /* "h:mm" in the 8x8 font, then a small AM/PM 2 pixels after the last digit. Returns the total width. */
 static int vlcd_time12(int x, int y, int hour, int minute, uint8_t c)
 {
@@ -1013,7 +1179,7 @@ static void vlcd_battery(void)
 {
     const uint8_t ink = topbar_ink();
     battery_update();
-    if (s_bat_pct == -2) return;
+ if (s_bat_pct == -2) return;
     const int x1 = BAT_X / 3 + 8 + 19, y = BAT_Y / 3; /* exactly where the game shows it */
     uint8_t px[12][19];
     memset(px, 0xFF, sizeof px);                  /* 0xFF = leave the background */
@@ -1034,20 +1200,22 @@ static void vlcd_battery(void)
 
 static SemaphoreHandle_t s_present_req;
 static volatile bool s_present_on, s_presenting;
+static volatile bool s_live_hold;                  /* shell picker open: a game that switches its screen off keeps its last picture */
 extern esp_lcd_panel_io_handle_t bsp_display_get_io(void);
 /* (2026-11-18: reading the panel - ID 0x04, scanline 0x45 - returns only zeros on this board, so there is
  * no software way to sync to the panel refresh; LCD_TE goes only to test pad TP3.) */
 /* In-game clock: the menu clock's look and place (virtual LCD 13,4 = panel 39,12), drawn on the shell in
  * the battery outline's darker shade, with the LCD grid. Region panel x 36..204, y 12..36. */
-#define GCLK_X 36
+#define GCLK_X (CLK_VX * 3 - 3)                  /* 36 on the AMOLED 2.16 */
 #define GCLK_Y 12
 #define GCLK_VW 56
 #define GCLK_VH 8
 static void game_clock_draw(void)
 {
-return;
-    if (s_size_q != 12) return;                    /* bigger sizes: no border */
-    int m = s_game_clock ? clock_minute() : -1;
+  return;
+    if (s_size_q > 12) return;                     /* bigger sizes: no border */
+    if (s_cls && cls_pad_count()) return;          /* (Yasashii: its top buttons sit in the border) */
+    int m = clock_shown() ? clock_minute() : -1;
     vlcd_rect(0, 0, GCLK_VW, GCLK_VH, 0);         /* s_vlcd is free while a game runs: use its corner */
     if (s_shot_show) {                             /* screenshot countdown / result instead of the time */
         char t[8];
@@ -1059,11 +1227,12 @@ return;
     uint16_t bg = s_bezel_col, ink;
     if (!bg) ink = RGB565(232, 226, 210);         /* no shell: off-white on black, like the battery */
     else { int r = (bg >> 11) & 31, g = (bg >> 5) & 63, bl = bg & 31; ink = (uint16_t)(((r * 9 / 16) << 11) | ((g * 9 / 16) << 5) | (bl * 9 / 16)); }
-    uint16_t bgc = fx ? s_col_lut[bg] : bg;
+    uint16_t bgc = fx && bg ? s_col_lut[bg] : bg;   /* no shell: true black like the rest of the border (the LCD SHADER lifts black) */
     uint16_t *o = s_strip;
     for (int y = 0; y < GCLK_VH * 3; y++)
         for (int x = 0; x < GCLK_VW * 3; x++) {
             uint16_t c = bgc;
+            if (s_shell_pic) { c = shell_at(GCLK_X + x, GCLK_Y + y); if (fx) c = s_col_lut[c]; }
             if (s_vlcd[(y / 3) * VL + x / 3]) c = fx ? ((grid && (x % 3 == 2 || y % 3 == 2)) ? s_grid_lut[ink] : s_col_lut[ink]) : ink;
             *o++ = (uint16_t)((c >> 8) | (c << 8));
         }
@@ -1114,6 +1283,14 @@ static const CareInfo CARE[] = {
     { 0x024FDFE6u, 0x12AC, 0x12B4, 0x12C0, 0x12FA, 4, 4, 4, 0x0F, 0 },     /* P's */
     { 0x024F6256u, 0x11A1, 0x11A8, 0x11B4, 0x11E2, 6, 0, 0, 0, 0 },        /* 4U+ */
     { 0x024C680Au, 0x12A9, 0x12B0, 0x12BC, 0x12EA, 6, 0, 0, 0, 0 },        /* 4U v001 */
+    /* Found from the owner's snapshots (2026-12-05), not from Paramix. Hexagontchi = Plus Color's block 4 bytes later
+     * (hunger 1/2/0 on its status screen; its WORK! box fills 1 px per point, 10 px); kept at a fixed maximum of 10
+     * (whether it grows like Plus Color's HAPPY! meter is not known). iD and iD Lovely Melody = iD L's layout 0x80
+     * lower (hunger, friend level in the same 17 px box, Gotchi Points 20 / 320 as shown); maximum 19 like iD L.
+     * Sickness flags not known for these (EZCARE leaves sickness alone). med is unused when mul is 0. */
+    { 0x00C4215Eu, 0x8129, 0x8130, 0x813C, 0x8129, 4, 0, 10, 0xFF, 0x0C },   /* Hexagontchi */
+    { 0x00C907FAu, 0x81A5, 0x81AC, 0x81B8, 0x81A5, 4, 0, 19, 0xFF, 0 },      /* iD */
+    { 0x00C939EAu, 0x81A5, 0x81AC, 0x81B8, 0x81A5, 4, 0, 19, 0xFF, 0 },      /* iD Lovely Melody */
 };
 static const CareInfo *care_find(Emu *e)
 {
@@ -1129,29 +1306,52 @@ static int care_happy_max(Emu *e, const CareInfo *c)
     if (!c->mask) return m > 2 ? 100 : 30;
     return c->mul * __builtin_popcount(m & c->mask) + c->add;
 }
+/* The pet's stats for the status bars and EZTOOLS (2026-12-05): colour games from the CARE table, Meets / On from
+ * the game's Param block (t18_game.c; Paramix Studio's T18Emu: hunger +0x05 full at 6, mood +0x11 up to 30, 100 as an
+ * adult (stage +0x52 >= 4), Tamapoints +0x20 16 bit). Meets / On before hatching or after the pet left: not known. */
+typedef struct { int hun, hunmax, hap, hapmax; uint32_t pts, ptsmax; } PetNow;
+static bool pet_now(PetNow *o)
+{
+    if (s_t18) {
+        int st = t18g_param_rd(0x52, 1), fl = t18g_param_rd(0x16, 1);
+        if (st < 1 || fl < 0 || (fl & 0x10)) return false;
+        o->hun = t18g_param_rd(0x05, 1); o->hunmax = 6;
+        o->hap = t18g_param_rd(0x11, 1); o->hapmax = st >= 4 ? 100 : 30;
+        o->pts = (uint32_t)t18g_param_rd(0x20, 2); o->ptsmax = 65535;
+        return true;
+    }
+    const CareInfo *c = care_find(s_emu);
+    if (!c) return false;
+    const uint8_t *pp = care_p(s_emu, c->pts);
+    o->hun = *care_p(s_emu, c->hun); o->hunmax = c->hunmax;
+    o->hap = *care_p(s_emu, c->hap); o->hapmax = care_happy_max(s_emu, c);
+    o->pts = pp[0] | pp[1] << 8 | pp[2] << 16 | (uint32_t)pp[3] << 24; o->ptsmax = 99999;
+    return true;
+}
+static bool pet_known(void) { PetNow p; return (s_t18 || s_emu) && pet_now(&p); }
 static volatile int s_bar_hmax = -1;
 static volatile bool s_care_redraw;                /* EZCARE cured the pet: a short C after the quick menu makes the game redraw */               /* the game's current happiness maximum (-1 = not known) */
 
 static void bars_draw(void)                        /* display task */
 {
-return;
-    if (!s_bars_on || !s_bar_game || s_size_q != 12) return;
-    const bool ps = s_bar_game == 2, idl = s_bar_game == 3, u4 = s_bar_game == 4;
-    const uint16_t (*icons)[16][16] = (ps || u4) ? FOOD_BALL : FOOD_BOWL;   /* rice balls: P's, 4U; rice bowls: Plus Color, iD L */
-    const int hmax = s_bar_hmax > 0 ? s_bar_hmax : ps ? 4 : idl ? 19 : u4 ? 30 : 10;           /* happiness: P's 0..4 (quarters), iD L friend level 0..19 (the game's own
+  return;
+    if (!s_bars_on || !s_bar_game || s_size_q > 12) return;
+    const bool ps = s_bar_game == 2, idl = s_bar_game == 3, u4 = s_bar_game == 4, on = s_bar_game == 5;
+    const uint16_t (*icons)[16][16] = (ps || u4 || on) ? FOOD_BALL : FOOD_BOWL;   /* Meets / On: rice balls too */   /* rice balls: P's, 4U; rice bowls: Plus Color, iD L */
+    const int hmax = s_bar_hmax > 0 ? s_bar_hmax : ps ? 4 : idl ? 19 : (u4 || on) ? 30 : 10;           /* happiness: P's 0..4 (quarters), iD L friend level 0..19 (the game's own
                                                         * maximum: 19 after candies and toys; its box looks full there), Plus Color 0..10 */
     const bool here = s_bars_shown_loc != 1;   /* hidden while away (switched with the screen change, see display_task) */
     if (!s_bars_buf) s_bars_buf = heap_caps_malloc(BOWLS_W * BARS_H * 2, MALLOC_CAP_SPIRAM);
     if (!s_bars_buf) return;
     const bool fx = colour_fx_on() && s_col_lut;
-    const uint16_t bg = s_bezel_col, bgp = bars_px(bg, fx);
+    const uint16_t bg = s_bezel_col, bgp = bg ? bars_px(bg, fx) : 0;   /* no shell: true black, as the border */
     int hunger = s_bar_hunger, happy = s_bar_happy;
     /* left: bowls */
-    for (int i = 0; i < BOWLS_W * BARS_H; i++) s_bars_buf[i] = bgp;
+    for (int i = 0; i < BOWLS_W * BARS_H; i++) s_bars_buf[i] = s_shell_pic ? bars_px(shell_at(BOWLS_X + i % BOWLS_W, BARS_Y + i / BOWLS_W), fx) : bgp;
     if (here && hunger >= 0 && hunger <= 20) {
         /* 4 slots, then overfed bowls (up to 2: the 2 hidden hearts) after a gap with a small "+" mark.
          * Kept neutral: overfeeding is not a bonus (fan wikis: it can count as overfeeding / affect evolution). */
-        const int norm = u4 ? 6 : 4;                   /* 4U+: six food slots, no overfed ones shown */
+        const int norm = (u4 || on) ? 6 : 4;           /* 4U+, Meets / On: six food slots, no overfed ones shown */
         int slots = hunger < norm ? norm : hunger > 6 ? 6 : hunger;
         int total = slots * 36 - 4 + (slots > norm ? 10 : 0), y0 = (BARS_H - total) / 2;   /* centred (owner prefers this to a fixed bottom line) */
         uint16_t ink = bg ? (uint16_t)(((((bg >> 11) & 31) * 9 / 16) << 11) | ((((bg >> 5) & 63) * 9 / 16) << 5) | ((bg & 31) * 9 / 16))
@@ -1189,7 +1389,7 @@ return;
     /* right: happiness gauge 17 px wide (4 px navy edge, rounded corners, white inside, pink fill in 2 px steps)
      * with a heart (11 x 10 blocks of 2 px; middle column 3 px so the tip centres on the gauge). IN: heart + 4 px
      * gap + gauge = the 4-bowl height (140 px). OUT: gauge 140 px, heart above it. Gauge x 448..464, centre 456. */
-    for (int i = 0; i < GAUGE_W * BARS_H; i++) s_bars_buf[i] = bgp;
+    for (int i = 0; i < GAUGE_W * BARS_H; i++) s_bars_buf[i] = s_shell_pic ? bars_px(shell_at(GAUGE_X + i % GAUGE_W, BARS_Y + i / GAUGE_W), fx) : bgp;
     if (happy > hmax) {                                /* never seen: show full, and say so in the log */
         static int logged;
         if (!logged) { logged = 1; ESP_LOGW(TAG, "happiness above %d: %d", hmax, happy); }
@@ -1213,16 +1413,32 @@ return;
             if (x >= 4 && x < gw - 4 && y >= 4 && y < gh - 4) {
                 int up = gh - 5 - y;                   /* 0 at the bottom of the inside */
                 if (up >= fill) c = white;
-                else if (u4 && s_bar_4u_fan) {         /* 4U: its fan's 13 colours, blue at the bottom to green at the top */
-                    /* (from the owner's 4U status-screen snapshot 2026-11-25: 00fc10 .. 0014f8, magenta frame b00068) */
-                    static const uint16_t FAN[13] = { RGB565(0, 252, 16), RGB565(0, 252, 56), RGB565(0, 252, 104), RGB565(0, 252, 144),
-                        RGB565(0, 252, 184), RGB565(0, 252, 232), RGB565(0, 232, 248), RGB565(0, 192, 248), RGB565(0, 148, 248),
-                        RGB565(0, 104, 248), RGB565(0, 64, 248), RGB565(0, 20, 248), RGB565(8, 0, 248) };
-                    int i = up * 13 / (gh - 8);       /* owner 2026-11-25: blue at the bottom, green at the top */
-                    c = FAN[12 - (i < 0 ? 0 : i > 12 ? 12 : i)];
+                else if (u4) {                         /* 4U / 4U+: the game's happiness wheel */
+                    /* From the owner's 4U snapshots (2026-12-05: a full wheel at 100 of 100): 39 shades round the wheel,
+                     * filled clockwise from 12 o'clock - blue, cyan, green, yellow, orange, red, magenta, purple - and
+                     * coloured by the value itself (out of 100): a pet with a maximum of 30 only reaches green (the
+                     * earlier 29-of-30 snapshot showed exactly the first 13). Here: blue at the bottom, upwards.
+                     * 4U+: assumed the same (owner). Values are the game's RGB565. */
+                    static const uint16_t FAN[39] = {
+                        0x081f, 0x00bf, 0x021f, 0x035f, 0x04bf, 0x061f, 0x075f, 0x07fd, 0x07f7, 0x07f2, 0x07ed, 0x07e7, 0x07e2,
+                        0x17e0, 0x57e0, 0x77e0, 0x97e0, 0xb7e0, 0xd7e0, 0xf7e0, 0xff40, 0xfde0, 0xfc80, 0xfb40, 0xf9e0, 0xf8a0,
+                        0xf802, 0xf807, 0xf80d, 0xf812, 0xf817, 0xf81d, 0xe81f, 0xc81f, 0xa81f, 0x881f, 0x681f, 0x481f, 0x281f };
+                    int i = up * hmax / (gh - 8) * 39 / 100;
+                    c = FAN[i < 0 ? 0 : i > 38 ? 38 : i];
                 }
-                else if (u4) c = RGB565(0, 64, 255);  /* 4U+: the blue of its fan */
-                else if (!ps && !idl) {                /* Plus Color: one colour per 10 points, the game's own rainbow */
+                else if (on) {                         /* Meets / On: its HAPPY bar's colours */
+                    /* Status screens (owner's snapshots): 6 px blocks, 18 in the box. A child at 30 of 30 shows the first
+                     * 8 blocks, an adult at 100 of 100 (Some, 2026-12-06; the same in Meets / On) all 18, in these colours
+                     * (game RGB565): orange, yellow, green, cyan, blue, purple, magenta, pink, red. Here the full gauge
+                     * height shows as many blocks as the game shows at the pet's maximum. */
+                    static const uint16_t ONC[18] = {
+                        0xfb40, 0xfde0, 0xf7e0, 0xb7e0, 0x57e0, 0x17e0, 0x07f2, 0x07fd, 0x075f,
+                        0x04bf, 0x021f, 0x081f, 0x681f, 0xa81f, 0xc81f, 0xe81f, 0xf80d, 0xf8a0 };
+                    const int nb = hmax >= 100 ? 18 : 8;
+                    int i = up * nb / (gh - 8);
+                    c = ONC[i < 0 ? 0 : i > 17 ? 17 : i];
+                }
+                else if (!ps && !idl) {         /* Plus Color: one colour per 10 points, the game's own rainbow */
                     /* (ROM 0x21cfe4: fa3f fb75 fc60 fe4a 07ef 05df 041f 001f, BGR panel -> these RGB colours) */
                     static const uint16_t SEG[8] = { RGB565(255, 68, 255), RGB565(172, 109, 255), RGB565(0, 141, 255), RGB565(82, 202, 255),
                                                      RGB565(123, 255, 0), RGB565(255, 186, 0), RGB565(255, 129, 0), RGB565(255, 0, 0) };
@@ -1260,6 +1476,7 @@ return;
 }
 
 static void game_present(void);
+static void skin_hi_build(void);
 static volatile uint32_t s_t18_pic_n;   /* Meets/On: pictures handed to the display */
 /* screen update timing (tearing investigation): updates, total/max send time, panel rows sent */
 static volatile uint32_t s_pr_n, s_pr_us, s_pr_max, s_pr_rows;
@@ -1286,11 +1503,14 @@ static void display_task(void *arg)
         xSemaphoreTake(s_present_req, portMAX_DELAY);
         s_presenting = true;
         pm_hold(s_pm_disp, true);
-        if (s_present_on && (s_emu || s_t18)) {
+        if (s_present_on && (s_emu || s_t18 || s_cls)) {
             if (s_bat_redraw) { s_bat_redraw = false; if (!s_lcd_off_shown) battery_draw(); }
             if (s_clock_redraw) { s_clock_redraw = false; if (!s_lcd_off_shown) game_clock_draw(); }
             if (s_bars_redraw) { s_bars_redraw = false; if (!s_lcd_off_shown) bars_draw(); }
             if (s_shot_req_grab) { s_shot_req_grab = false; shot_grab(); s_shot_grabbed = true; }   /* what is on screen now */
+            if (s_pad_redraw && s_cls && cls_pad_count() && !s_lcd_off_shown) {   /* Yasashii's buttons changed */
+                s_pad_redraw = false; pad_border_draw(); s_show_all = true;
+            }
             int64_t t0 = esp_timer_get_time();
             uint32_t r0 = s_pr_rows;
             uint64_t w0 = s_emu ? s_emu->lcd_writes : 0;
@@ -1319,37 +1539,52 @@ static inline bool in_rrect(int u, int v, int x0, int y0, int x1, int y1, int r)
     int dy = v < y0 + r ? y0 + r - v : v > y1 - r ? v - (y1 - r) : 0;
     return dx * dx + dy * dy <= r * r + r;        /* "+ r": rounder pixel circles */
 }
+#define GAP_SHADE 20                               /* % of the shell's brightness in the gap around the game */
 static inline bool bezel_at(int u, int v)         /* shell colour up to the screen edge, 1 pixel black gap */
 {
-    return !in_rrect(u, v, 15, 15, 144, 144, 2);
+    const int g = s_ax / (s_size_q / 4);           /* the game's edge in game pixels (16 at 3x; 56 at 2x on the 1.54) */
+    return !in_rrect(u, v, g - 1, g - 1, g + GRAM_W, g + GRAM_H, 2);
 }
 
+/* The gap around the game (2026-12-07): a very dark shade of the shell, not pure black - a long black column on the
+ * AMOLED made the shell above and below it look lighter (vertical lines from the gap's corners to the screen edge,
+ * owner's report; the panel's column crosstalk). c: the shell as sent (colour tables applied, not swapped). */
+static inline uint16_t gap_col(uint16_t c)
+{
+    return (uint16_t)(((c >> 11) * GAP_SHADE / 100) << 11 | (((c >> 5) & 63) * GAP_SHADE / 100) << 5 | ((c & 31) * GAP_SHADE / 100));
+}
 static void bezel_rect(int x0, int y0, int x1, int y1)    /* render [x0,x1)x[y0,y1) of the bezel band */
 {
     uint16_t c = s_bezel_col;
-    if ((s_colour != 100 || s_lcd_look) && s_col_lut) c = s_col_lut[c];
+    if (colour_fx_on() && s_col_lut) c = s_col_lut[c];
+    uint16_t gp = gap_col(c);
+    gp = (uint16_t)((gp >> 8) | (gp << 8));
     c = (uint16_t)((c >> 8) | (c << 8));
     const int rows = (STRIP_BYTES / 2 / (x1 - x0)) & ~1;
     for (int ys = y0; ys < y1; ys += rows) {     /* in strips that fit the DMA buffer */
         int ye = ys + rows < y1 ? ys + rows : y1;
         uint16_t *o = s_strip;
         for (int y = ys; y < ye; y++)
-            for (int x = x0; x < x1; x++)
-                *o++ = bezel_at(x / GAME_SCALE, y / GAME_SCALE) ? c : 0;   /* GAME_X = 16 game pixels */
+            for (int x = x0; x < x1; x++) {
+                uint16_t p = c;
+                if (s_shell_pic) { p = shell_at(x, y); if (colour_fx_on() && s_col_lut) p = s_col_lut[p]; p = (uint16_t)((p >> 8) | (p << 8)); }
+                *o++ = (s_shell_pic || bezel_at(x / (s_size_q / 4), y / (s_size_q / 4))) ? p : gp;   /* in game pixels (a picture: no ring) */
+            }
         esp_lv_adapter_dummy_draw_blit(s_disp, x0, ys, x1, ye, s_strip, true);
     }
 }
 
 static void bezel_draw(void)
 {
-return; 
-    if (s_size_q != 12) return;                    /* bigger sizes: black around the game */
+  return;
+    s_pad_redraw = true;
+    if (s_size_q > 12) return;                     /* bigger sizes: black around the game */
     if (!s_bezel_col) return;
-    const int ge = GAME_Y + GRAM_H * GAME_SCALE;   /* 432 */
-    bezel_rect(0, 0, SCR_W, GAME_Y);               /* top */
+    const int g0 = s_ax, ge = s_ax + s_area;      /* the game area (48..432 at 3x) */
+    bezel_rect(0, 0, SCR_W, g0);                   /* top */
     bezel_rect(0, ge, SCR_W, SCR_H);               /* bottom */
-    bezel_rect(0, GAME_Y, GAME_X, ge);             /* left */
-    bezel_rect(GAME_X + GRAM_W * GAME_SCALE, GAME_Y, SCR_W, ge);   /* right */
+    bezel_rect(0, g0, g0, ge);                     /* left */
+    bezel_rect(ge, g0, SCR_W, ge);                 /* right */
 }
 
 /* Panel sleep (battery, 2026-11-20): while the game's LCD is off the AMOLED is put to sleep (display off 0x28,
@@ -1387,6 +1622,89 @@ static void panel_wake_end(void)
     s_panel_asleep = false;
 }
 static void panel_wake_now(void) { if (panel_wake_begin()) panel_wake_end(); }
+
+/* Yasashii's six buttons at the panel's full resolution (owner 2026-12-07: smoother, and out of the way of a screen
+ * picture): 64x64 sprites from classic_game.c (built again only when a button's state changes), centred at
+ * PADX_k / PADY in the shell border - top row above the game, bottom row below it, reaching a little into the game
+ * square. Rows in the border are sent by pad_border_draw; rows inside the game are laid over each game row in
+ * game_present (pad_overlay). Touch: the third of the screen above / below (pad_hit). */
+#define PAD_R 32
+static inline int pad_x(int k) { return 100 + 140 * (k % 3); }
+static inline int pad_y(int k) { return k < 3 ? 36 : SCR_H - 36; }
+static uint16_t *s_pad_spr; static uint8_t *s_pad_sa;   /* PSRAM: 6 sprites of 64x64 */
+static uint8_t s_pad_key[6];
+static void pad_sprites_invalidate(void) { memset(s_pad_key, 0xFF, sizeof s_pad_key); s_pad_redraw = true; }
+static void pad_sprites_free(void) { heap_caps_free(s_pad_spr); heap_caps_free(s_pad_sa); s_pad_spr = NULL; s_pad_sa = NULL; }
+static bool pad_sprites_update(void)
+{
+    if (!s_pad_spr) {
+        s_pad_spr = heap_caps_malloc(6 * 64 * 64 * 2, MALLOC_CAP_SPIRAM); s_pad_sa = heap_caps_malloc(6 * 64 * 64, MALLOC_CAP_SPIRAM);
+        if (!s_pad_spr || !s_pad_sa) { pad_sprites_free(); return false; }
+        memset(s_pad_key, 0xFF, sizeof s_pad_key);
+    }
+    uint8_t lamps, held; int cur;
+    cls_pad_state(&lamps, &held, &cur);
+    for (int k = 0; k < 6; k++) {
+        const uint8_t key = (uint8_t)(((lamps >> k) & 1) | (((held >> k) & 1) << 1) | ((cur == k) << 2));
+        if (key == s_pad_key[k]) continue;
+        cls_pad_sprite(k, key & 1, key & 2, key & 4, s_pad_spr + k * 4096, s_pad_sa + k * 4096);
+        s_pad_key[k] = key;
+    }
+    return true;
+}
+static inline uint16_t pad_mix(int k, int sx, int sy, uint16_t under_sw)   /* sprite pixel over a sent (swapped) pixel */
+{
+    const int i = k * 4096 + sy * 64 + sx, a = s_pad_sa[i];
+    if (!a) return under_sw;
+    uint16_t c = s_pad_spr[i];
+    if (colour_fx_on() && s_col_lut) c = s_col_lut[c];
+    if (a < 255) c = mixa565(c, (uint16_t)((under_sw >> 8) | (under_sw << 8)), a);
+    return (uint16_t)((c >> 8) | (c << 8));
+}
+static void pad_overlay(int Y, uint16_t *line, int lx0, int w)   /* game row Y: line[p] = panel x s_ax + p */
+{
+    if (!s_pad_spr) return;
+    for (int k = 0; k < 6; k++) {
+        const int sy = Y - (pad_y(k) - PAD_R);
+        if (sy < 0 || sy >= 64) continue;
+        const int bx = pad_x(k) - PAD_R;
+        for (int sx = 0; sx < 64; sx++) {
+            const int p = bx + sx - s_ax;
+            if (p >= lx0 && p < lx0 + w) line[p] = pad_mix(k, sx, sy, line[p]);
+        }
+    }
+}
+static inline uint16_t border_px(int x, int y)     /* the border at panel x, y as bezel_rect sends it (swapped) */
+{
+    if (s_size_q > 12 || !s_bezel_col) return 0;
+    uint16_t p = s_shell_pic ? shell_at(x, y) : s_bezel_col;
+    if (colour_fx_on() && s_col_lut) p = s_col_lut[p];
+    if (!s_shell_pic && !bezel_at(x / (s_size_q / 4), y / (s_size_q / 4))) p = gap_col(p);
+    return (uint16_t)((p >> 8) | (p << 8));
+}
+static void pad_border_draw(void)                  /* display task (or before the game's first picture) */
+{
+    if (!pad_sprites_update()) return;
+    for (int k = 0; k < 6; k++) {
+        const int x0 = pad_x(k) - PAD_R, y0 = pad_y(k) - PAD_R;
+        for (int Y = y0; Y < y0 + 64;) {           /* blocks of rows outside the game square */
+            if (Y >= s_ax && Y < s_ax + s_area) { Y++; continue; }
+            int Ye = Y;
+            while (Ye < y0 + 64 && !(Ye >= s_ax && Ye < s_ax + s_area) && Ye - Y < 32) Ye++;
+            uint16_t *o = s_strip;
+            for (int y = Y; y < Ye; y++)
+                for (int sx = 0; sx < 64; sx++) *o++ = pad_mix(k, sx, y - y0, border_px(x0 + sx, y));
+            esp_lv_adapter_dummy_draw_blit(s_disp, x0, Y, x0 + 64, Ye, s_strip, true);
+            Y = Ye;
+        }
+    }
+}
+static int pad_hit(int px, int py)                 /* the button under a touch at panel px, py (-1 = none) */
+{
+    const int row = py < SCR_H / 6 + 4 ? 0 : py >= SCR_H - SCR_H / 6 - 4 ? 3 : -1;
+    if (row < 0 || px < 0 || px >= SCR_W) return -1;
+    return row + (px < 170 ? 0 : px < 310 ? 1 : 2);
+}
 
 static void game_display_begin(void)
 {
@@ -1476,8 +1794,9 @@ static void game_present(void)
 #endif
     /* The game switched its LCD off (power saving: display off / sleep): show a blank screen, like the toy.
      * It keeps running; when it switches the LCD back on, the whole picture is sent again. */
-    const bool lcd_on = s_t18 ? s_t18_scr_on : s_emu->lcd.disp_on && s_emu->lcd.sleep_out;
+    const bool lcd_on = s_cls ? s_cls_scr_on : s_t18 ? s_t18_scr_on : s_emu->lcd.disp_on && s_emu->lcd.sleep_out;
     if (!lcd_on) {
+        if (s_live_hold) return;                  /* (shell picker: the last picture stays while the player chooses) */
         if (!s_lcd_off_shown) {                   /* whole screen dark: game, bezel and battery */
             ESP_LOGI(TAG, "Game switched its screen off");
             panel_fill_black(0, 0, SCR_W, SCR_H);
@@ -1514,17 +1833,19 @@ static void game_present(void)
         battery_draw();
         game_clock_draw();
         bars_draw();
+        if (s_cls && cls_pad_count()) { s_pad_redraw = false; pad_border_draw(); }
         s_show_all = true;
         game_present();                           /* draw the picture first, then light the panel */
         panel_wake_end();
         bsp_display_brightness_set(s_brightness);
         return;
     }
+    if (s_cls && s_skin_scr480 && (s_skin_hi_n != s_area || s_skin_hi_dirty)) skin_hi_build();   /* (new SIZE / shell) */
     static uint8_t last_madctl = 0xFF, last_inv = 0xFF;
-    const uint8_t madctl = s_t18 ? 0 : s_emu->lcd.madctl, inv = s_t18 ? 0 : s_emu->lcd.inverted;   /* T18: plain RGB565 */
+    const uint8_t madctl = s_t18 || s_cls ? 0 : s_emu->lcd.madctl, inv = s_t18 || s_cls ? 0 : s_emu->lcd.inverted;   /* T18, classics: plain RGB565 */
     if (madctl != last_madctl || inv != last_inv) {
         ESP_LOGI(TAG, "LCD settings: MADCTL 0x%02x (colour order %s), COLMOD 0x%02x, inverted %d",
-                 madctl, (madctl & 0x08) ? "BGR" : "RGB", s_t18 ? 0x55 : s_emu->lcd.colmod, inv);
+                 madctl, (madctl & 0x08) ? "BGR" : "RGB", s_t18 || s_cls ? 0x55 : s_emu->lcd.colmod, inv);
         last_madctl = madctl; last_inv = inv;
         s_show_all = true;
     }
@@ -1548,6 +1869,10 @@ static void game_present(void)
     }
     s_show_all = false;
     if (x1 < 0) { xSemaphoreGive(s_ready_mtx); return; }
+    if (s_cls) {                                   /* (segment shadows fall a little right of / below a change) */
+        x1 = x1 + 2 < GRAM_W ? x1 + 2 : GRAM_W - 1;
+        y1 = y1 + 2 < GRAM_H ? y1 + 2 : GRAM_H - 1;
+    }
 
     /* Snapshot the changed rectangle first and send exactly that. */
     for (int y = y0; y <= y1; y++) memcpy(&s_shown[y][x0], &s_ready[y][x0], (size_t)(x1 - x0 + 1) * 2);
@@ -1567,7 +1892,7 @@ static void game_present(void)
      * game pixel darker with the LCD shader) and the grid line (all darker). Panel rows are copies. */
     static uint16_t lineN[SCR_W], lineG[SCR_W];
     const bool fx = colour_fx_on() && s_col_lut && s_grid_lut;
-    const bool grid = fx && s_lcd_look;
+    const bool grid = fx && s_lcd_look && !s_cls;    /* (classics draw their own LCD dots) */
     const int lx0 = X0 - s_ax;                         /* slice of the lines that is sent */
     int built = -1;
     for (int Y = Y0; Y < Y1; Y += rows) {
@@ -1576,6 +1901,71 @@ static void game_present(void)
         for (int yy = Y; yy < Ye; yy++) {
             int py = yy - s_ax;
             int sy = s_srcx[py];
+            if (s_cls && s_skin_hi && s_skin_hl && s_skin_hi_n == s_area) {   /* classic with a screen picture: every panel row */
+                const uint16_t *src = s_shown[sy], *bg = s_skin_hi + py * s_area, *gh = s_skin_hi_gh + py * s_area;
+                const uint16_t *bgl = s_skin_hl + py * s_area, *ghl = s_skin_ghl + py * s_area;
+                const uint8_t *icm = s_skin_icm ? s_skin_icm + py * s_area : NULL;
+                /* lit segments cast a faint shadow on the print behind the LCD (as BrickEmuPy draws it):
+                 * 10% darker, SH panel pixels down and right (4 at 3x) */
+                const int SH = (4 * s_area + 192) / 384;
+                const uint16_t *ssrc = py >= SH ? s_shown[s_srcx[py - SH]] : NULL;
+                const uint8_t *sicm = py >= SH && s_skin_icm ? s_skin_icm + (py - SH) * s_area : NULL;
+                const uint16_t INKC = cls_ink();
+                uint16_t inkp = fx ? s_col_lut[INKC] : INKC; inkp = (uint16_t)((inkp >> 8) | (inkp << 8));
+                for (int p = lx0; p < lx0 + w; p++) {
+                    const uint16_t k = src[s_srcx[p]];
+                    uint16_t out; int a = 0;
+                    if (k == INKC) { lineN[p] = inkp; continue; }
+                    if (k == CLS_KEY_BG) out = bgl[p];
+                    else if (k == CLS_KEY_GH) out = ghl[p];
+                    else if (k == CLS_KEY_ION || k == CLS_KEY_IOFF) {   /* icon cell: blend by coverage */
+                        const int cov = icm ? icm[p] : 0;
+                        if (!cov) out = bgl[p];
+                        else {
+                            uint16_t c;
+                            if (k == CLS_KEY_ION) { a = cov; c = mixa565(INKC, bg[p], cov); } else c = mixa565(gh[p], bg[p], cov);
+                            if (fx) c = s_col_lut[c];
+                            out = (uint16_t)((c >> 8) | (c << 8));
+                        }
+                    } else { uint16_t c = fx ? s_col_lut[k] : k; lineN[p] = (uint16_t)((c >> 8) | (c << 8)); continue; }
+                    if (ssrc && p >= SH && a < 255) {        /* shadow from the pixel up-left */
+                        const uint16_t sk = ssrc[s_srcx[p - SH]];
+                        const int ink = sk == INKC ? 255 : sk == CLS_KEY_ION && sicm ? sicm[p - SH] : 0;
+                        if (ink) {
+                            uint16_t c = (uint16_t)((out >> 8) | (out << 8));
+                            c = mixa565(0, c, 26 * ink * (255 - a) / (255 * 255));
+                            out = (uint16_t)((c >> 8) | (c << 8));
+                        }
+                    }
+                    lineN[p] = out;
+                }
+                if (s_pad_spr) pad_overlay(yy, lineN, lx0, w);   /* Yasashii's buttons reaching into the game */
+                memcpy(o, lineN + lx0, (size_t)w * 2);
+                o += w;
+                built = -1;
+                continue;
+            }
+            if (s_cls) {   /* classic, plain look (owner 2026-12-07): the same faint shadow as with a screen picture -
+                            * lit dots and icons darken the LCD 10% SH panel pixels down and right. (A classic with a
+                            * screen picture took the path above and never gets here, so no double shadow.) */
+                const int SH = (4 * s_area + 192) / 384;
+                const uint16_t INKC = cls_ink();
+                const uint16_t *src = s_shown[sy], *ssrc = py >= SH ? s_shown[s_srcx[py - SH]] : NULL;
+                for (int p = lx0; p < lx0 + w; p++) {
+                    const uint16_t k = src[s_srcx[p]];
+                    uint16_t c = k;
+                    if (bgr) c = (uint16_t)((c >> 11) | (c & 0x07E0) | ((c & 0x1F) << 11));
+                    if (inv) c = (uint16_t)~c;
+                    if (fx) c = s_col_lut[c];
+                    if (k != INKC && ssrc && p >= SH && ssrc[s_srcx[p - SH]] == INKC) c = mixa565(0, c, 26);
+                    lineN[p] = (uint16_t)((c >> 8) | (c << 8));
+                }
+                if (s_pad_spr) pad_overlay(yy, lineN, lx0, w);   /* Yasashii's buttons reaching into the game */
+                memcpy(o, lineN + lx0, (size_t)w * 2);
+                o += w;
+                built = -1;
+                continue;
+            }
             if (sy != built) {
                 built = sy;
                 const uint16_t *src = s_shown[sy];
@@ -1746,8 +2136,61 @@ static void menu_sleep(void)
 /* Read the keys (call every ~10 ms). A key counts as pressed when its level differs from idle for two
  * reads in a row (debounce). Returns the keys that went down since last time. */
 static uint64_t s_raw_hist;                       /* raw key readings, newest in the low 3 bits */
+/* LCD 1.54 (owner 2026-12-05): the middle key (PWR) does not switch the board off by itself (it only holds the
+ * power on while pressed). Holding it POWER_HOLD_S: a running game leaves (saved as usual), then TamaNest
+ * releases the power latch; the board goes off when the key is let go. On USB power it stays on. */
+#define POWER_HOLD_S 5
+static volatile bool s_power_req;
+static void power_off_now(void)
+{
+    ESP_LOGI(TAG, "Power off (middle key held)");
+    bsp_display_brightness_set(0);
+    vTaskDelay(pdMS_TO_TICKS(200));                /* the screen goes dark first; SD files are closed in the menus */
+    battery_power_off();
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    s_power_req = false;                           /* (only reached on USB power: the board stays on) */
+    bsp_display_brightness_set(s_brightness);
+}
+
+#if TL_MENUSHOT
+/* README screenshots: 3 s after the last key press the menu on screen is printed over USB once: the virtual LCD's colour
+ * numbers (160x160) and the full-resolution title band (ov_pixel), as hex lines. The Mac draws the PNG with the
+ * base palette and LCD grid (tools/readme_shots). */
+int64_t s_mshot_t;
+static void menushot_poll(void)
+{
+    static int64_t key_t; static uint8_t kseen = 0xFF; static bool armed = true;
+    const int64_t now = esp_timer_get_time();
+    if (s_keys != kseen) { kseen = s_keys; key_t = now; armed = true; }   /* (the menu may animate: wait for the keys) */
+    if (!armed || !s_mshot_t || now - key_t < 3000000 || now - s_mshot_t > 2000000 || s_vlcd_direct) return;
+    armed = false;
+    static int n;
+    const char *ot = s_ov_text; int ox = s_ov_x, oy = s_ov_y;   /* the list screens clear the title layer after drawing */
+    if (!s_ov_text && s_mshot_ov) { s_ov_text = s_mshot_ov; s_ov_x = s_mshot_ox; s_ov_y = s_mshot_oy; }
+    printf("MSHOT BEGIN %d ov %d %d\n", ++n, s_ov_text ? 1 : 0, s_ov_y);
+    for (int y = 0; y < VL; y++) {
+        printf("MV %03d ", y);
+        for (int x = 0; x < VL; x++) printf("%02x", s_vlcd[y * VL + x]);
+        printf("\n");
+        fflush(stdout); vTaskDelay(pdMS_TO_TICKS(4));   /* (the USB port drops bytes when its buffer is full) */
+    }
+    if (s_ov_text)
+        for (int Y = s_ov_y; Y < s_ov_y + 32 && Y < SCR_H; Y++) {
+            printf("MO %03d ", Y);
+            for (int X = 0; X < SCR_W; X++) printf("%d", ov_pixel(X, Y));
+            printf("\n");
+            fflush(stdout); vTaskDelay(pdMS_TO_TICKS(6));
+        }
+    printf("MSHOT END %d\n", n);
+    fflush(stdout);
+    s_ov_text = ot; s_ov_x = ox; s_ov_y = oy;
+}
+#endif
 static uint8_t keys_poll(void)
 {
+#if TL_MENUSHOT
+    menushot_poll();
+#endif
     static uint8_t raw_prev;                       /* the previous raw reading (debounce) */
     if (!s_emu_running && !s_usb_drive) {          /* menu sleep */
         static int64_t last_key;
@@ -1758,7 +2201,7 @@ static uint8_t keys_poll(void)
             menu_sleep();
             uint8_t raw = 0;                       /* the waking key: held keys count as already down */
             for (int k = 0; k < 3; k++) if (gpio_get_level(s_key_gpio[k]) != s_key_idle[k]) raw |= (uint8_t)(1 << k);
-            if (s_flip) raw = (uint8_t)((raw & 2) | ((raw & 1) << 2) | ((raw & 4) >> 2));
+            raw = key_orient(raw);
             /* the keys held right now count as already down, so the waking press does nothing in the menu. (Was
              * raw | 7 = all three "held": a key's mark only cleared when that key was pressed again, so after the
              * first wake an unused key stayed "held" and the menu never slept again - owner 2026-11-23.) */
@@ -1770,13 +2213,22 @@ static uint8_t keys_poll(void)
     uint8_t raw = 0;
     for (int k = 0; k < 3; k++)
         if (gpio_get_level(s_key_gpio[k]) != s_key_idle[k]) raw |= (uint8_t)(1 << k);
-    if (s_flip) raw = (uint8_t)((raw & 2) | ((raw & 1) << 2) | ((raw & 4) >> 2));   /* buttons at the bottom: still A B C left to right */
-#if CONFIG_TAMANEST_BOARD_LCD154
-    if (raw != raw_prev) {                         /* TEMP diagnostics for the 1.54 port (2026-12-04) */
-        extern volatile uint32_t g_vp_draws, g_vp_dones, g_vp_notifies;
-        ESP_LOGI(TAG, "KEYS154 raw %d%d%d (GPIO0=%d GPIO5=%d GPIO4=%d) | screen draws %lu done %lu notified %lu",
-                 raw & 1, (raw >> 1) & 1, (raw >> 2) & 1, gpio_get_level(0), gpio_get_level(5), gpio_get_level(4),
-                 (unsigned long)g_vp_draws, (unsigned long)g_vp_dones, (unsigned long)g_vp_notifies);
+    raw = key_orient(raw);                         /* still A B C left to right (top to bottom on a side) */
+#ifdef CONFIG_TAMANEST_BOARD_LCD154
+    {   /* middle key held POWER_HOLD_S: save and switch off (once per hold) */
+        static int64_t b_t0; static bool b_done;
+        int64_t t = esp_timer_get_time();
+        if (raw & 2) {
+            if (!b_t0) b_t0 = t;
+            else if (!b_done && t - b_t0 > POWER_HOLD_S * 1000000LL) {
+                b_done = true; s_power_req = true;
+                ESP_LOGI(TAG, "Middle key held %d s: saving and switching off", POWER_HOLD_S);
+            }
+        } else { b_t0 = 0; b_done = false; }
+        if (s_power_req && !s_emu_running && !s_usb_drive) power_off_now();
+        static int64_t clk_saved;                  /* no clock chip: remember the time every 10 minutes */
+        if (!clk_saved) clk_saved = t;
+        else if (t - clk_saved > 600000000LL) { clk_saved = t; rtc_save_time(); }
     }
 #endif
     s_raw_hist = (s_raw_hist << 3) | raw;          /* last readings, 3 bits each (developer diagnostics) */
@@ -1808,6 +2260,13 @@ static uint8_t keys_poll(void)
 #define AUDIO_LATENCY_MS  50
 #define AUDIO_LATENCY_T18_MS 160        /* Meets/On: a bigger buffer for the emulator's short hiccups (2026-12-03) */
 #define T18_NOTE_LOOK_MS 160            /* Meets/On: a sound starts once the emulator is this far past its start (no stretching) */
+/* (2026-12-06, owner: 4U / iD sounds stretched like the On's were) the colour games use the same playback rules: a sound
+ * group starts once the emulator is this far past it, then plays at real speed; catching up skips only silences */
+#define COLOUR_NOTE_LOOK_MS 100
+#define COLOUR_LATENCY_MS   100
+/* (2026-12-06, owner: P1 presses not snappy) classics run in steady 2 ms steps and never fall behind: a short delay */
+#define CLASSIC_NOTE_LOOK_MS 20
+#define CLASSIC_LATENCY_MS   20
 static volatile uint32_t s_t18_note_waits;
 static uint64_t s_t18_grp_end;   /* guest ns where the last sound ended (a group: sounds less than 60 ms apart) */
 #define T18_GROUP_GAP_NS 60000000ULL   /* chunks a sound waited for the emulator (log) */
@@ -2014,7 +2473,7 @@ static void audio_task(void *arg)
             continue;
         }
         uint64_t emu = read_cycles();
-        uint64_t lat = (uint64_t)AUDIO_LATENCY_MS * 1000000ULL;
+        uint64_t lat = 50ULL * 1000000ULL;
         if (emu < lat) {
             buzzer_set(0);
             vTaskDelay(pdMS_TO_TICKS(5));
@@ -2114,11 +2573,18 @@ static void draw_loading_raw(int percent)
     s_ov_text = NULL;
 }
 
+/* (2026-12-06) why the last ROM load failed, shown small under CANNOT LOAD ROM so a player's report names the cause */
+static const char *s_load_err;
+#define LOAD_FAIL(why) do { if (!s_load_err) s_load_err = (why); } while (0)
 static void show_error(const char *line1, const char *line2)
 {
     vlcd_clear(0);
     vlcd_text_center(64, line1, 2);
     if (line2) vlcd_text_center(76, line2, 2);
+    if (s_load_err && !strcmp(line1, "CANNOT LOAD ROM")) {
+        vlcd_text_small_center(89, s_load_err, 2);
+        s_load_err = NULL;
+    }
     vlcd_text_center(100, "PRESS ANY KEY", 1);
     vlcd_present();
     while (!keys_poll()) vTaskDelay(pdMS_TO_TICKS(10));
@@ -2235,7 +2701,7 @@ static void rs_used(uint8_t *used, uint32_t skip_id)   /* blocks referenced by t
 static bool rs_pinned(uint32_t id);
 static bool rom_store_copy(const char *filepath, const char *filename, size_t rom_size)   /* the 2026-11-18 loader: copies, dropping the oldest ROM when full */
 {
-    if (!rs_open()) return false;
+    if (!rs_open()) { LOAD_FAIL("ROM STORE NOT FOUND"); return false; }
     uint32_t id = rs_fnv((const uint8_t *)filename, strlen(filename));
     uint32_t stamp = 1;
     for (int k = 0; k < RS_MAX_ROMS; k++) if (s_rs_roms[k].stamp >= stamp) stamp = s_rs_roms[k].stamp + 1;
@@ -2250,7 +2716,7 @@ static bool rom_store_copy(const char *filepath, const char *filename, size_t ro
         return true;
     }
     FILE *f = fopen(filepath, "rb");
-    if (!f) { ESP_LOGE(TAG, "Cannot open file on SD: %s", filepath); return false; }
+    if (!f) { ESP_LOGE(TAG, "Cannot open file on SD: %s", filepath); LOAD_FAIL("FILE NOT FOUND"); return false; }
     ESP_LOGI(TAG, "ROM store: adding '%s'...", filename);
     s_loading_tip = "FIRST LOAD TAKES LONGER."; s_loading_tip2 = "TIP: SETTINGS > FAST LOAD";
     if (me >= 0) rs_drop(me);                     /* a half-built entry never counts as stored */
@@ -2259,6 +2725,7 @@ static bool rom_store_copy(const char *filepath, const char *filename, size_t ro
     uint8_t *used = heap_caps_calloc(s_rs_nblk, 1, MALLOC_CAP_SPIRAM), *mine = heap_caps_calloc(s_rs_nblk, 1, MALLOC_CAP_SPIRAM);
     uint8_t *sd = heap_caps_malloc(RS_BLK, MALLOC_CAP_SPIRAM), *fl = heap_caps_malloc(RS_BLK, MALLOC_CAP_SPIRAM);
     bool ok = used && mine && sd && fl;
+    if (!ok) LOAD_FAIL("NOT ENOUGH MEMORY");
     if (ok) rs_used(used, id);
     int64_t t0 = esp_timer_get_time(), t_sd = 0, t_wr = 0;
     int n_empty = 0, n_shared = 0, n_written = 0, last_pct = -1;
@@ -2293,7 +2760,7 @@ static bool rom_store_copy(const char *filepath, const char *filename, size_t ro
                     pass = 0;
                 }
             }
-            if (pick < 0) { ESP_LOGE(TAG, "ROM store: no room"); ok = false; break; }
+            if (pick < 0) { ESP_LOGE(TAG, "ROM store: no room"); LOAD_FAIL("STORE FULL: UNPIN A GAME"); ok = false; break; }
             t = esp_timer_get_time();
             s_rs_hash[pick] = 0;
             esp_partition_read(s_rs_part, (size_t)pick * RS_BLK, fl, RS_BLK);
@@ -2305,6 +2772,7 @@ static bool rom_store_copy(const char *filepath, const char *filename, size_t ro
                 for (uint32_t i = 0; i < 4096; i += 4) if (*(const uint32_t *)(sd + pg + i) != 0xFFFFFFFFu) { pe = false; break; }
                 if (!pe && esp_partition_write(s_rs_part, (size_t)pick * RS_BLK + pg, sd + pg, 4096) != ESP_OK) ok = false;
             }
+            if (!ok) LOAD_FAIL("ROM STORE WRITE ERROR");
             t_wr += esp_timer_get_time() - t;
             if (!ok) break;
             s_rs_hash[pick] = h;
@@ -2417,21 +2885,40 @@ static bool rs_is_stored(uint32_t id) { if (!rs_open()) return false; for (int k
 static bool rom_store_load(const char *filepath, const char *filename, size_t rom_size)
 {
     rom_ram_free();
-    if (!rs_open()) return false;
+    if (!rs_open()) { LOAD_FAIL("ROM STORE NOT FOUND"); return false; }
     uint32_t id = rs_fnv((const uint8_t *)filename, strlen(filename));
     rs_count_play(id);
     int me = -1;
     for (int k = 0; k < RS_MAX_ROMS; k++) if (s_rs_roms[k].id == id) me = k;
+    {   /* (2026-12-06) the store knows ROMs by file name: a different file copied under the same name kept the old copy
+         * (and its list of empty blocks). Its size and modification time are remembered ("f<id>"); if they change the
+         * file is read again - blocks that are still the same are found in the store, so a re-copied identical file
+         * costs one read and no flash writes. */
+        struct stat st; uint32_t fs[2] = { 0, 0 }, old[2] = { 0, 0 };
+        if (stat(filepath, &st) == 0) { fs[0] = (uint32_t)st.st_size; fs[1] = (uint32_t)st.st_mtime; }
+        char fk[12]; snprintf(fk, sizeof fk, "f%08lx", (unsigned long)id);
+        nvs_handle_t nvs; bool have = false;
+        if (nvs_open("romstore", NVS_READONLY, &nvs) == ESP_OK) { size_t l = sizeof old; have = nvs_get_blob(nvs, fk, old, &l) == ESP_OK && l == sizeof old; nvs_close(nvs); }
+        bool changed = have && fs[0] && (old[0] != fs[0] || old[1] != fs[1]);
+        if (changed) ESP_LOGW(TAG, "ROM store: '%s' has changed on the SD card (size %lu -> %lu, date changed: %s) - reading it again",
+                              filename, (unsigned long)old[0], (unsigned long)fs[0], old[1] != fs[1] ? "yes" : "no");
+        if ((changed || !have) && fs[0] && nvs_open("romstore", NVS_READWRITE, &nvs) == ESP_OK) {
+            if (changed) { char xk[12]; snprintf(xk, sizeof xk, "x%08lx", (unsigned long)id); nvs_erase_key(nvs, xk); }
+            nvs_set_blob(nvs, fk, fs, sizeof fs);
+            nvs_commit(nvs); nvs_close(nvs);
+        }
+        if (changed && me >= 0) { rs_drop(me); rs_save(0, NULL); me = -1; }
+    }
     if (me >= 0) return rom_store_copy(filepath, filename, rom_size);   /* already stored: instant */
     FILE *f = fopen(filepath, "rb");
-    if (!f) { ESP_LOGE(TAG, "Cannot open file on SD: %s", filepath); return false; }
+    if (!f) { ESP_LOGE(TAG, "Cannot open file on SD: %s", filepath); LOAD_FAIL("FILE NOT FOUND"); return false; }
     char key[12]; snprintf(key, sizeof key, "x%08lx", (unsigned long)id);
     uint8_t emp[16] = { 0 }; bool have_emp = false;
     { nvs_handle_t nvs; if (nvs_open("romstore", NVS_READONLY, &nvs) == ESP_OK) { size_t l = 16; have_emp = nvs_get_blob(nvs, key, emp, &l) == ESP_OK && l == 16; nvs_close(nvs); } }
     uint8_t *used = heap_caps_calloc(s_rs_nblk, 1, MALLOC_CAP_SPIRAM), *mine = heap_caps_calloc(s_rs_nblk, 1, MALLOC_CAP_SPIRAM);
     uint8_t *fl = heap_caps_malloc(RS_BLK, MALLOC_CAP_SPIRAM);
     uint32_t *hsh = heap_caps_calloc(128, 4, MALLOC_CAP_SPIRAM);
-    if (!used || !mine || !fl || !hsh) { fclose(f); free(used); free(mine); free(fl); free(hsh); return false; }
+    if (!used || !mine || !fl || !hsh) { fclose(f); free(used); free(mine); free(fl); free(hsh); LOAD_FAIL("NOT ENOUGH MEMORY"); return false; }
     rs_used(used, id);
     int n_free = 0;
     for (uint32_t k = 0; k < s_rs_nblk; k++) if (!used[k]) n_free++;
@@ -2454,7 +2941,7 @@ static bool rom_store_load(const char *filepath, const char *filename, size_t ro
         else buf = heap_caps_malloc(RS_BLK, MALLOC_CAP_SPIRAM);
         if (!buf) { nomem = true; break; }
 #define FREE_BUF() do { if (buf != scratch) free(buf); } while (0)
-        if (fseek(f, (long)b * RS_BLK, SEEK_SET) != 0) { FREE_BUF(); ok = false; break; }
+        if (fseek(f, (long)b * RS_BLK, SEEK_SET) != 0) { FREE_BUF(); LOAD_FAIL("SD CARD READ ERROR"); ok = false; break; }
         size_t n = fread(buf, 1, RS_BLK, f);
         if (n < RS_BLK) memset(buf + n, 0xFF, RS_BLK - n);
         bool empty = true;
@@ -2464,8 +2951,8 @@ static bool rom_store_load(const char *filepath, const char *filename, size_t ro
             uint32_t h = rs_fnv(buf, RS_BLK);
             int found = -1;
             for (uint32_t k = 0; k < s_rs_nblk && found < 0; k++)
-                if (used[k] && s_rs_hash[k] == h && esp_partition_read(s_rs_part, (size_t)k * RS_BLK, fl, RS_BLK) == ESP_OK && memcmp(fl, buf, RS_BLK) == 0)
-                    found = (int)k;
+                if (s_rs_hash[k] == h && esp_partition_read(s_rs_part, (size_t)k * RS_BLK, fl, RS_BLK) == ESP_OK && memcmp(fl, buf, RS_BLK) == 0)
+                    found = (int)k;   /* (2026-12-06: also free blocks that still hold the bytes - e.g. a re-read changed file) */
             if (found >= 0) { FREE_BUF(); s_rom_map[b] = (uint8_t)found; mine[found] = 1; n_shared++; }   /* (kept if its owner is dropped) */
             else if (buf == scratch) { need[b] = 1; hsh[b] = h; n_new++; }
             else { s_rom_ram[b] = buf; hsh[b] = h; n_new++; }
@@ -2475,6 +2962,8 @@ static bool rom_store_load(const char *filepath, const char *filename, size_t ro
         if (pct / 2 != last_pct / 2) { last_pct = pct; draw_loading(pct); }
     }
     int64_t t_read = esp_timer_get_time() - t0;
+    n_free = 0;                                   /* (blocks found free but still holding this ROM's bytes are now its own) */
+    for (uint32_t k = 0; k < s_rs_nblk; k++) if (!used[k] && !mine[k]) n_free++;
     if (ok && nomem) {                            /* no memory even for one block: the old way (respects pins) */
         ESP_LOGW(TAG, "ROM store: not enough memory to read '%s' first - copying it the old way", filename);
         fclose(f); free(scratch);
@@ -2507,16 +2996,16 @@ static bool rom_store_load(const char *filepath, const char *filename, size_t ro
         for (uint32_t b = 0; ok && b < 128; b++) {
             if (!s_rom_ram[b] && !need[b]) continue;
             if (need[b]) {                            /* not kept: read it again */
-                if (fseek(f, (long)b * RS_BLK, SEEK_SET) != 0) { ok = false; break; }
+                if (fseek(f, (long)b * RS_BLK, SEEK_SET) != 0) { LOAD_FAIL("SD CARD READ ERROR"); ok = false; break; }
                 size_t nr = fread(scratch, 1, RS_BLK, f);
                 if (nr < RS_BLK) memset(scratch + nr, 0xFF, RS_BLK - nr);
-                if (rs_fnv(scratch, RS_BLK) != hsh[b]) { ok = false; break; }
+                if (rs_fnv(scratch, RS_BLK) != hsh[b]) { LOAD_FAIL("SD CARD READ ERROR"); ok = false; break; }
             }
             int pick = -1;
             for (int pass = 0; pass < 2 && pick < 0; pass++)
                 for (uint32_t k = 0; k < s_rs_nblk && pick < 0; k++)
                     if (!used[k] && !mine[k] && (pass > 0 || s_rs_hash[k] == 0)) pick = (int)k;
-            if (pick < 0) { ok = false; break; }
+            if (pick < 0) { LOAD_FAIL("ROM STORE FULL"); ok = false; break; }
             const uint8_t *src = need[b] ? scratch : s_rom_ram[b];
             s_rs_hash[pick] = 0;
             esp_partition_read(s_rs_part, (size_t)pick * RS_BLK, fl, RS_BLK);
@@ -2528,7 +3017,7 @@ static bool rom_store_load(const char *filepath, const char *filename, size_t ro
                 for (uint32_t i = 0; i < 4096; i += 4) if (*(const uint32_t *)(src + pg + i) != 0xFFFFFFFFu) { pe = false; break; }
                 if (!pe && esp_partition_write(s_rs_part, (size_t)pick * RS_BLK + pg, src + pg, 4096) != ESP_OK) ok = false;
             }
-            if (!ok) break;
+            if (!ok) { LOAD_FAIL("ROM STORE WRITE ERROR"); break; }
             s_rs_hash[pick] = hsh[b];
             s_rom_map[b] = (uint8_t)pick; mine[pick] = 1;
             free(s_rom_ram[b]); s_rom_ram[b] = NULL; need[b] = 0;
@@ -2573,6 +3062,20 @@ static bool rom_store_load(const char *filepath, const char *filename, size_t ro
     return true;
 }
 
+/* (2026-12-06) content signature of the loaded ROM (FNV of its 64 KB block hashes): saves remember it, so a save made
+ * with another ROM file under the same name is noticed. 0 = not known (old-style mapped ROM). */
+static uint32_t s_rom_sig;
+static void rom_sig_compute(uint32_t rom_size)
+{
+    s_rom_sig = 0;
+    if (!s_rom_in_store) return;
+    uint32_t h[128];
+    for (uint32_t b = 0; b < 128; b++)
+        h[b] = (b << 16) >= rom_size ? 0 : s_rom_ram[b] ? rs_fnv(s_rom_ram[b], RS_BLK)
+             : s_rom_map[b] < s_rs_nblk ? s_rs_hash[s_rom_map[b]] : 0;
+    s_rom_sig = rs_fnv((const uint8_t *)h, sizeof h);
+}
+
 /* Point the emulator's ROM blocks at the store or the PSRAM copies (after tc_init). */
 static void rom_apply_map(Emu *e)
 {
@@ -2602,13 +3105,13 @@ static uint8_t *load_rom_storage(const char *filepath, const char *filename, siz
          * features had used and freed memory, one unbroken 4 MB block was sometimes not left ("CANNOT LOAD ROM" after a
          * Meets/On game). The emulator reads the ROM per 64 KB block anyway (rom_apply_map). */
         FILE *f = fopen(filepath, "rb");
-        if (!f) return NULL;
+        if (!f) { LOAD_FAIL("FILE NOT FOUND"); return NULL; }
         rom_ram_free();
         size_t off = 0;
         for (uint32_t b = 0; off < rom_size; b++) {
             const size_t want = (rom_size - off) < CHUNK ? (rom_size - off) : CHUNK;
             uint8_t *blk = heap_caps_malloc(CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            if (!blk) { fclose(f); rom_ram_free(); return NULL; }
+            if (!blk) { fclose(f); rom_ram_free(); LOAD_FAIL("NOT ENOUGH MEMORY"); return NULL; }
             s_rom_ram[b] = blk;
             size_t n = fread(blk, 1, want, f);
             if (n < CHUNK) memset(blk + n, 0xFF, CHUNK - n);
@@ -2718,6 +3221,7 @@ static volatile bool s_quit_req;                   /* quick menu SAVE & QUIT: le
  * part is moved into a page. The used pages are written into the save file after the normal data. */
 #define PG_PAGES 128                              /* 128 x 8 KB = 1 MB (PSRAM): room for imported items, VDPs */
 #define PG_MAGIC 0x31504750u                      /* "PGP1" */
+#define RSIG_MAGIC 0x31474953u                    /* "SIG1": the ROM's content signature (s_rom_sig), after the pages */
 static uint8_t *s_pg_pool, *s_pg_snap;
 static uint32_t s_pg_snap_n;
 
@@ -2853,12 +3357,12 @@ static void sd_organise(void)
 {
     /* every folder a player uses exists from the first start (owner 2026-11-23); logs/ only in developer builds */
     mkdir("/sdcard/roms", 0777); mkdir("/sdcard/saves", 0777); mkdir(SAVE_BACKUP_DIR, 0777); mkdir("/sdcard/update", 0777); mkdir("/sdcard/dlc", 0777);
-    mkdir("/sdcard/exports", 0777); mkdir("/sdcard/screenshots", 0777);
+    mkdir("/sdcard/exports", 0777); mkdir("/sdcard/screenshots", 0777); mkdir("/sdcard/skins", 0777);
 #if TL_DEVLOG
     mkdir("/sdcard/logs", 0777);
 #endif
-    { static const char *const G[] = { "ID", "IDL", "PS", "4U", "4UPLUS" };   /* DLC folder per game */
-      char d[32]; for (int i = 0; i < 5; i++) { snprintf(d, sizeof d, "/sdcard/dlc/%s", G[i]); mkdir(d, 0777); } }
+    { static const char *const G[] = { "ID", "IDL", "PS", "4U", "4UPLUS", "ON", "TAMAGO" };   /* DLC folder per game */
+      char d[32]; for (int i = 0; i < 7; i++) { snprintf(d, sizeof d, "/sdcard/dlc/%s", G[i]); mkdir(d, 0777); } }
     int moved = 0;
     DIR *d = opendir("/sdcard/roms");
     struct dirent *e;
@@ -2938,8 +3442,15 @@ static void save_daily_backup(const char *romfile, const char *path)
     }
 }
 
+static const char *s_save_alt;                    /* (dev) write the save to this path instead, no daily backup */
 static bool save_write_snap(const char *romfile)
 {
+    if (s_cls) {                                   /* classics: the copy cls_snapshot made between run chunks */
+        char path[160];
+        save_path(path, sizeof path, romfile, ".sav");
+        save_daily_backup(romfile, path);
+        return cls_write_snapshot(path);
+    }
     if (s_t18) {                                   /* T18: the snapshot t18g_snapshot made between run chunks */
         char path[160];
         save_path(path, sizeof path, romfile, ".sav");
@@ -2955,6 +3466,7 @@ static bool save_write_snap(const char *romfile)
     char path[160], tmp[160];
     save_path(path, sizeof path, romfile, ".sav");
     save_path(tmp, sizeof tmp, romfile, ".tmp");
+    if (s_save_alt) snprintf(path, sizeof path, "%s", s_save_alt);
     FILE *f = fopen(tmp, "wb");
     if (!f) { ESP_LOGE(TAG, "Save: cannot create %s", tmp); return false; }
     SaveHdr h = { SAVE_MAGIC, sizeof(Emu), OVL_SLOTS, OVL_SIZE, SAVE_GRAM_BYTES };
@@ -2964,20 +3476,43 @@ static bool save_write_snap(const char *romfile)
         uint32_t pg_h[2] = { PG_MAGIC, s_pg_snap_n };
         ok = fwrite(pg_h, sizeof pg_h, 1, f) == 1 && fwrite(s_pg_snap, OVL_SIZE, s_pg_snap_n, f) == s_pg_snap_n;
     }
+    if (ok && s_rom_sig) { uint32_t sg[2] = { RSIG_MAGIC, s_rom_sig }; ok = fwrite(sg, sizeof sg, 1, f) == 1; }
     ok = (fclose(f) == 0) && ok;
     if (!ok) { ESP_LOGE(TAG, "Save: write failed"); unlink(tmp); return false; }
-    save_daily_backup(romfile, path);                 /* first save of the day: the old one becomes a backup */
+    if (!s_save_alt) save_daily_backup(romfile, path);   /* first save of the day: the old one becomes a backup */
     unlink(path);
     if (rename(tmp, path) != 0) { ESP_LOGE(TAG, "Save: rename failed"); return false; }
     ESP_LOGI(TAG, "Saved progress to %s", path);
     return true;
 }
 
+static void vlcd_title(const char *title);
+/* (2026-12-06) a save made with another ROM file of the same name: ask. true = load it anyway. */
+static bool rom_changed_prompt(void)
+{
+    vlcd_clear(0);
+    vlcd_title(IC_ABOUT " SAVE CHECK");
+    static const char *const L[] = { "THIS SAVE WAS MADE WITH", "ANOTHER ROM FILE OF THE", "SAME NAME.", "",
+                                     "B: LOAD THE SAVE ANYWAY", "C: START FRESH (THE OLD", "SAVE IS KEPT AS A COPY)" };
+    const int n = sizeof L / sizeof L[0];
+    vlcd_rect(6, 44, VL - 12, 10 + n * 9, 1);
+    for (int i = 0; i < n; i++) vlcd_text_small_center(49 + i * 9, L[i], 2);
+    vlcd_text_center(134, "B:LOAD  C:FRESH", 1);
+    vlcd_clock(); vlcd_battery(); vlcd_present();
+    while (keys_poll()) vTaskDelay(pdMS_TO_TICKS(10));        /* a key still held from the ROM list */
+    int k;
+    while (!((k = keys_poll()) & 6)) vTaskDelay(pdMS_TO_TICKS(10));
+    while (keys_poll()) vTaskDelay(pdMS_TO_TICKS(10));        /* not into the game */
+    return (k & 2) != 0;
+}
+
 /* Load a save for romfile into e (fresh from tc_init). Returns true if restored. */
+static const char *s_load_alt;                    /* (dev replay) load this file instead; no .prev/.bak copies */
 static bool save_load(const char *romfile, Emu *e)
 {
     char path[160];
     save_path(path, sizeof path, romfile, ".sav");
+    if (s_load_alt) snprintf(path, sizeof path, "%s", s_load_alt);
     FILE *f = fopen(path, "rb");
     if (!f) return false;
     SaveHdr h;
@@ -2985,11 +3520,29 @@ static bool save_load(const char *romfile, Emu *e)
     bool ok = fread(&h, sizeof h, 1, f) == 1 && h.magic == SAVE_MAGIC && h.emu_size == sizeof(Emu) &&
               h.ovl_slots == OVL_SLOTS && h.ovl_size == OVL_SIZE && h.gram_bytes == SAVE_GRAM_BYTES &&
               fread(s_snap, 1, total, f) == total;
-    uint32_t pg_h[2] = {0, 0}, pg_n = 0;
-    if (ok && fread(pg_h, sizeof pg_h, 1, f) == 1 && pg_h[0] == PG_MAGIC && pg_h[1] <= PG_PAGES && s_pg_snap)
-        pg_n = fread(s_pg_snap, OVL_SIZE, pg_h[1], f) == pg_h[1] ? pg_h[1] : 0;
+    uint32_t pg_h[2] = {0, 0}, pg_n = 0, sig = 0, ch[2];
+    if (ok && fread(ch, sizeof ch, 1, f) == 1) {   /* optional chunks: pages ("PGP1"), then the ROM signature ("SIG1") */
+        if (ch[0] == PG_MAGIC && ch[1] <= PG_PAGES && s_pg_snap) {
+            pg_h[0] = ch[0]; pg_h[1] = ch[1];
+            pg_n = fread(s_pg_snap, OVL_SIZE, pg_h[1], f) == pg_h[1] ? pg_h[1] : 0;
+            if (fread(ch, sizeof ch, 1, f) != 1) ch[0] = 0;
+        }
+        if (ch[0] == RSIG_MAGIC) sig = ch[1];
+    }
     fclose(f);
     if (!ok) { ESP_LOGW(TAG, "Save %s is not usable (other version or damaged), starting fresh", path); return false; }
+    if (sig && s_rom_sig && sig != s_rom_sig && !s_load_alt) {
+        ESP_LOGW(TAG, "Save %s was made with another ROM file (signature %08lx, this ROM %08lx)", path,
+                 (unsigned long)sig, (unsigned long)s_rom_sig);
+        if (!rom_changed_prompt()) {
+            char old[168];
+            snprintf(old, sizeof old, "%s.oldrom", path);
+            remove(old); rename(path, old);
+            ESP_LOGW(TAG, "Starting fresh; the old save is kept as %s", old);
+            return false;
+        }
+        ESP_LOGW(TAG, "Loading it anyway (player's choice)");
+    }
     const Emu *se = (const Emu *)s_snap;
     if (se->dev.osc3_hz == 18432000u && e->dev.osc3_hz == OSC3_4U && e->dev.nfc_pn512) {   /* 4U save from before the 30 MHz fix */
         DeviceProfile d = se->dev; d.osc3_hz = OSC3_4U;
@@ -3006,17 +3559,18 @@ static bool save_load(const char *romfile, Emu *e)
         if (stat(prev, &st) == 0 && rename(prev, path) == 0) return save_load(romfile, e);
         return false;
     }
-    {   /* safety copy of the save as it was before this session: <rom>.sav.prev (replaced on every load) */
+    if (!s_load_alt) {   /* safety copy of the save as it was before this session: <rom>.sav.prev (replaced on every load) */
         char prev[168];
         snprintf(prev, sizeof prev, "%s.prev", path);
         FILE *fp = fopen(prev, "wb");
         if (fp) {
             bool w = fwrite(&h, sizeof h, 1, fp) == 1 && fwrite(s_snap, 1, total, fp) == total;
             if (w && pg_n) { fwrite(pg_h, sizeof pg_h, 1, fp); fwrite(s_pg_snap, OVL_SIZE, pg_n, fp); }
+            if (w && sig) { uint32_t sg[2] = { RSIG_MAGIC, sig }; fwrite(sg, sizeof sg, 1, fp); }
             fclose(fp);
         }
     }
-    {   /* one-time safety copy (<rom>.sav.bak) before the date fix starts changing loaded saves */
+    if (!s_load_alt) {   /* one-time safety copy (<rom>.sav.bak) before the date fix starts changing loaded saves */
         char bak[168];
         snprintf(bak, sizeof bak, "%s.bak", path);
         FILE *fb = fopen(bak, "rb");
@@ -3072,6 +3626,15 @@ static inline uint32_t guest_mclk(const Emu *e)
     return e->cmu.mclk_hz ? e->cmu.mclk_hz : e->dev.osc3_hz;
 }
 
+#if TL_DEVLOG
+/* (2026-12-06, player report: P's slows down, then speeds up for half a second) where the time went in a slow 3 s window */
+static int64_t s_dg_run_max, s_dg_gap_max, s_dg_last_end, s_dg_behind_max;
+/* (2026-12-06) hardware counters over the emulator runs: real CPU clock and cache-miss stalls (core 1) */
+#include "xtensa_perfmon_access.h"
+#include "xtensa/xt_perf_consts.h"
+static uint64_t s_dg_ccyc, s_dg_dst, s_dg_ist, s_dg_rus, s_dg_rcyc; static bool s_dg_pm;
+static uint32_t s_dg_run_pc0, s_dg_run_pc1, s_dg_run_cyc;
+#endif
 static void emu_task(void *arg)
 {
     /* Pace the guest by its own time. The game switches its CPU clock (MCLK) between 20 MHz and slow
@@ -3089,6 +3652,9 @@ static void emu_task(void *arg)
         int64_t now = esp_timer_get_time();
         owed += (now - last) * 1000 * s_time_warp;
         if (s_tr_t0 && owed / 1000 > s_tr_behind_max) { s_tr_behind_max = (int32_t)(owed / 1000); s_tr_behind_at = (int32_t)((now - s_tr_t0) / 1000); }
+#if TL_DEVLOG
+        if (owed / 1000 > s_dg_behind_max) s_dg_behind_max = owed / 1000;
+#endif
         last = now;
         /* The game works in bursts (drawing a screen) with rests between. Lag from a burst is caught up in
          * the following rest, so the game clock keeps real time. Only beyond 2 s of lag do we give up. */
@@ -3138,7 +3704,28 @@ static void emu_task(void *arg)
                 s_chunk_ns0 = gns; s_chunk_c0 = s_emu->cycles; s_chunk_hz = hz;
                 uint32_t tr_h0 = esp_cpu_get_cycle_count();
                 uint64_t tr_skip0 = tc_prof.halt_cyc + tc_prof.idle_cyc, tr_g20 = tc_hle.guest2, tr_h20 = tc_hle.host2;
+#if TL_DEVLOG
+                int64_t dg_t0 = esp_timer_get_time(); uint32_t dg_pc0 = s_emu->pc;
+                if (s_dg_last_end && dg_t0 - s_dg_last_end > s_dg_gap_max) s_dg_gap_max = dg_t0 - s_dg_last_end;
+#endif
+#if TL_DEVLOG
+                if (!s_dg_pm) { s_dg_pm = true; xtensa_perfmon_stop();
+                    xtensa_perfmon_init(0, XTPERF_CNT_D_STALL, XTPERF_MASK_D_STALL_ALL, 0, -1);
+                    xtensa_perfmon_init(1, XTPERF_CNT_I_STALL, 0x3FF, 0, -1);
+                    xtensa_perfmon_reset(0); xtensa_perfmon_reset(1); xtensa_perfmon_start(); }
+                uint32_t pm_c0 = esp_cpu_get_cycle_count(), pm_d0 = xtensa_perfmon_value(0), pm_i0 = xtensa_perfmon_value(1);
+                uint64_t pm_g0 = s_emu->cycles, pm_s0 = tc_prof.halt_cyc + tc_prof.idle_cyc;
+#endif
                 tc_run(s_emu, s_emu->cycles + cyc);
+#if TL_DEVLOG
+                s_dg_ccyc += esp_cpu_get_cycle_count() - pm_c0;
+                s_dg_dst += xtensa_perfmon_value(0) - pm_d0; s_dg_ist += xtensa_perfmon_value(1) - pm_i0;
+                {   uint64_t rc = s_emu->cycles - pm_g0, sk = tc_prof.halt_cyc + tc_prof.idle_cyc - pm_s0; s_dg_rcyc += rc > sk ? rc - sk : 0; }
+                {   int64_t t1 = esp_timer_get_time(); s_dg_rus += t1 - dg_t0;
+                    if (t1 - dg_t0 > s_dg_run_max) { s_dg_run_max = t1 - dg_t0; s_dg_run_pc0 = dg_pc0; s_dg_run_pc1 = s_emu->pc;
+                                                     s_dg_run_cyc = (uint32_t)(s_emu->cycles - s_chunk_c0); }
+                    s_dg_last_end = t1;   }
+#endif
                 if (s_tr_t0) {                            /* press trace: cost of the executed guest cycles */
                     s_tr_host += esp_cpu_get_cycle_count() - tr_h0;
                     uint64_t ran_c = s_emu->cycles - s_chunk_c0, skip = tc_prof.halt_cyc + tc_prof.idle_cyc - tr_skip0;
@@ -3229,6 +3816,52 @@ static void emu_task(void *arg)
                      guest_mclk(s_emu) / 1e6, (double)(s_emu->cycles - st_c0) / 1e6 / wall_s,
                      100.0 * (double)tc_prof.idle_cyc / (double)((s_emu->cycles - st_c0) ? (s_emu->cycles - st_c0) : 1),
                      (unsigned long)tc_prof.nb_skips);
+#if TL_DEVLOG
+            if (!s_pet_asleep && (s_dg_behind_max > 200000 || (double)(gns - st_g0) / 1e9 / wall_s < 0.95)) {   /* (asleep: naps build up lag on purpose) */
+                int tb = 0; for (int b = 1; b < 128; b++) if (tc_dg_blk[b] > tc_dg_blk[tb]) tb = b;
+                ESP_LOGW(TAG, "  behind up to %lld ms: slow memory reads %lu (ROM through the slow path %lu, most in flash block %02x0000: %lu) | fetch windows %lu | I/O reads %lu writes %lu | IRQs %lu",
+                         s_dg_behind_max / 1000, (unsigned long)tc_prof.mem_rd, (unsigned long)tc_dg_slow, tb, (unsigned long)tc_dg_blk[tb],
+                         (unsigned long)tc_prof.fetchwin, (unsigned long)tc_prof.io_rd, (unsigned long)tc_prof.io_wr, (unsigned long)tc_prof.irq_taken);
+                ESP_LOGW(TAG, "  behind (2): peripheral ticks %lu (%.0f ms of ESP), core calls %lu, halts with a wake-up pending %lu | I/O %06lx:%lu %06lx:%lu %06lx:%lu",
+                         (unsigned long)tc_prof.tick, (double)tc_prof.tick_host_cyc / 240e3, (unsigned long)tc_prof.exec_calls, (unsigned long)tc_prof.spur_wake,
+                         (unsigned long)tc_prof.io_addr[0], (unsigned long)tc_prof.io_cnt[0], (unsigned long)tc_prof.io_addr[1], (unsigned long)tc_prof.io_cnt[1],
+                         (unsigned long)tc_prof.io_addr[2], (unsigned long)tc_prof.io_cnt[2]);
+                ESP_LOGW(TAG, "  behind: longest emulator run %lld ms (%lu guest cycles, pc %06lx -> %06lx), longest pause between runs %lld ms, overlays %d, pages in use %d",
+                         s_dg_run_max / 1000, (unsigned long)s_dg_run_cyc, (unsigned long)s_dg_run_pc0, (unsigned long)s_dg_run_pc1,
+                         s_dg_gap_max / 1000, (int)s_emu->ovl.n, (int)(s_pg_pool ? pg_used_max(s_emu) : 0));
+                double ex = s_dg_rcyc ? (double)s_dg_rcyc : 1;
+                ESP_LOGW(TAG, "  behind (3): CPU %.0f MHz while running | per executed guest cycle: %.1f ESP cycles, data-cache stalls %.1f, code-cache stalls %.1f (%.1f M executed)",
+                         s_dg_rus ? (double)s_dg_ccyc / (double)s_dg_rus : 0, (double)s_dg_ccyc / ex, (double)s_dg_dst / ex, (double)s_dg_ist / ex, s_dg_rcyc / 1e6);
+                ESP_LOGW(TAG, "  behind (4): native draw loops %lu calls (%.0f ms of ESP), resumes %lu (%.0f ms), busy-loop checks %lu (%.0f ms) | executed guest cycles %.0f ms of ESP in total",
+                         (unsigned long)tc_prof.d2_n, tc_prof.d2_cyc / 240e3, (unsigned long)tc_prof.hr_n, tc_prof.hr_cyc / 240e3,
+                         (unsigned long)tc_prof.nb_n, tc_prof.nb_cyc / 240e3, s_dg_ccyc / 240e3);
+            }
+            if (s_autotest || (!s_pet_asleep && (s_dg_behind_max > 200000 || (double)(gns - st_g0) / 1e9 / wall_s < 0.95))) {   /* (2026-12-06) where the ESP time went, by guest code */
+                char ln[400]; int n = 0;
+                for (int t = 0; t < 8; t++) {
+                    int bi = -1; for (int i = 0; i < 256; i++) if (tc_dg_k[i] && (bi < 0 || tc_dg_v[i] > tc_dg_v[bi])) bi = i;
+                    if (bi < 0) break;
+                    n += snprintf(ln + n, sizeof ln - n, " %06lx %.0fms/%lu", (unsigned long)((tc_dg_k[bi] & 0x7FFFFFFu) << 5), tc_dg_v[bi] / 240e3, (unsigned long)tc_dg_c[bi]);
+                    tc_dg_k[bi] |= 0x40000000u; tc_dg_v[bi] = 0;   /* (taken) */
+                }
+                ESP_LOGW(TAG, "  behind (5): ESP time by guest code (address ms/ticks):%s", ln);
+                ESP_LOGW(TAG, "  behind (7): busy-loop passes not skippable: too many writes %lu, side effects %lu, sp/flags %lu, registers %lu, memory %lu"
+                         " | loops %06lx:%lu %06lx:%lu %06lx:%lu %06lx:%lu",
+                         (unsigned long)tc_prof.nb_why[0], (unsigned long)tc_prof.nb_why[1], (unsigned long)tc_prof.nb_why[2],
+                         (unsigned long)tc_prof.nb_why[3], (unsigned long)tc_prof.nb_why[4],
+                         (unsigned long)tc_prof.nb_wl[0], (unsigned long)tc_prof.nb_wlc[0], (unsigned long)tc_prof.nb_wl[1], (unsigned long)tc_prof.nb_wlc[1],
+                         (unsigned long)tc_prof.nb_wl[2], (unsigned long)tc_prof.nb_wlc[2], (unsigned long)tc_prof.nb_wl[3], (unsigned long)tc_prof.nb_wlc[3]);
+                n = 0; ln[0] = 0;
+                for (int i = 0; i < 16; i++) if (tc_prof.nb_wreg[i]) n += snprintf(ln + n, sizeof ln - n, " r%d:%lu", i, (unsigned long)tc_prof.nb_wreg[i]);
+                n += snprintf(ln + n, sizeof ln - n, " | addresses (8xxxxxxx = side effect):");
+                for (int i = 0; i < 8; i++) if (tc_prof.nb_wac[i]) n += snprintf(ln + n, sizeof ln - n, " %08lx:%lu", (unsigned long)tc_prof.nb_wa[i], (unsigned long)tc_prof.nb_wac[i]);
+                ESP_LOGW(TAG, "  behind (8): registers that differed:%s", ln);
+            }
+            s_dg_ccyc = s_dg_dst = s_dg_ist = s_dg_rus = s_dg_rcyc = 0;
+            memset(tc_dg_k, 0, sizeof tc_dg_k); memset(tc_dg_v, 0, sizeof tc_dg_v); memset(tc_dg_c, 0, sizeof tc_dg_c);
+            tc_prof.d2_cyc = tc_prof.nb_cyc = tc_prof.hr_cyc = 0; tc_prof.d2_n = tc_prof.nb_n = tc_prof.hr_n = 0;
+            s_dg_run_max = s_dg_gap_max = s_dg_behind_max = 0; tc_dg_slow = 0; memset(tc_dg_blk, 0, sizeof tc_dg_blk);
+#endif
             if (tc_hle.host2) {                           /* measuring (2026-11-21): engine v2 get-pixel cost */
                 double busy_cyc = (double)st_busy * 240.0;
                 double gex = (double)(s_emu->cycles - st_c0) - (double)tc_prof.idle_cyc;
@@ -3449,6 +4082,10 @@ static void t18_emu_task(void *arg)
     uint8_t gmask = 0; uint64_t gm_until = 0;   /* the buttons as the game sees them (BUTTON QUEUE) */
     bool key_hold = false;                       /* after a nap: queued keys wait until the catch-up is nearly done */
     int64_t boost_t0 = 0, owed_prev = 0, boost_us = 0, behind_t0 = 0; int prev_mask = 0, boosts = 0; uint32_t idle_avg = 0;
+    /* Saving boost (2026-12-05, owner: "can PLEASE WAIT be faster than the original?"; always on, no setting): while the game writes its
+     * flash (its first-start setup, hatching, items) the game's CPU runs up to 4x faster, as long as the ESP keeps up
+     * (the same 12 ms back-off as the menu boost). Ends 150 ms after the last write. */
+    extern uint32_t t18_fp_calls; uint32_t sv_prev = t18_fp_calls; int64_t sv_last = 0; bool sv_on = false; int sv_boosts = 0;
     int64_t dg_last = 0, dg_gap = 0, dg_step = 0, dg_nap = 0, dg_out = 0, dg_napmax = 0; int dg_naps = 0, dg_longnaps = 0;   /* longest gap between steps / step, time napping / outside */
     t18g_set_cpu_k(cpu_k);
     while (s_emu_running) {
@@ -3492,6 +4129,15 @@ static void t18_emu_task(void *arg)
                 }
                 t18g_run_us(us, gmask);
                 dg_last = esp_timer_get_time();
+                if (t18_fp_calls - sv_prev >= 4u) {          /* (the game is writing its flash) */
+                    sv_last = dg_last;
+                    if (!sv_on && s_t18_scr_on) { sv_on = true; sv_boosts++; if (cpu_k > 1) { cpu_k = 1; t18g_set_cpu_k(cpu_k); cpu_ok = 0; } }
+                }
+                sv_prev = t18_fp_calls;
+                if (sv_on && dg_last - sv_last > 150000) {
+                    sv_on = false;
+                    if (cpu_k < 4 && !boost_t0) { cpu_k = 4; t18g_set_cpu_k(cpu_k); cpu_ok = 0; }
+                }
                 if (dg_last - s0_ > dg_step) dg_step = dg_last - s0_;
                 if (boost_t0) {
                     int64_t bt = esp_timer_get_time() - boost_t0;
@@ -3501,7 +4147,7 @@ static void t18_emu_task(void *arg)
                     idle_avg = (idle_avg * 7u + (fr > 256u ? 256u : fr)) / 8u;
                     if (bt > 1000000 || (bt > 80000 && idle_avg > 160u) || !s_fast_menus) {
                         boost_t0 = 0; boost_us += bt;
-                        if (cpu_k < 4) { cpu_k = 4; t18g_set_cpu_k(cpu_k); cpu_ok = 0; }
+                        if (cpu_k < 4 && !sv_on) { cpu_k = 4; t18g_set_cpu_k(cpu_k); cpu_ok = 0; }
                     }
                 }
                 gns += us * 1000ULL; owed -= (int64_t)us * 1000;
@@ -3527,7 +4173,7 @@ static void t18_emu_task(void *arg)
              * (2026-11-26: "owed < 10 ms" never held - the task naps a tick at a time - and the CPU stayed at 25%) */
             int busy_pct = (int)(100 * ad_busy / (now - adapt_t));
             adapt_t = now; ad_busy = 0;
-            int k = cpu_k, k_lo = boost_t0 ? 2 : 4;       /* FAST MENUS boost: k 3 = the game's CPU at 1.33x */
+            int k = cpu_k, k_lo = sv_on ? 1 : boost_t0 ? 2 : 4;   /* FAST MENUS boost: k 2 = the game's CPU at 2x; saving: k 1 = 4x */
             if (!s_t18_scr_on || k < k_lo) { k = 4; cpu_ok = 0; }   /* (also when FAST MENUS was switched off) */
             /* (2026-12-02: faster than the toy (k < 4) only while the ESP keeps up: 15 ms behind -> a step back at once) */
             else if (k < 4 && owed > 15000000LL) { cpu_ok = 0; k++; }
@@ -3572,9 +4218,9 @@ static void t18_emu_task(void *arg)
                 static uint32_t b0, r0, f0, c0;
                 uint32_t t18_xjit_hot(void);
                 {   extern uint32_t t18_spi_bytes; static uint32_t sb0;
-                    extern uint32_t t18_sx_bytes; static uint32_t sx0;
-                    if (t18_spi_bytes != sb0 || t18_sx_bytes != sx0) ESP_LOGI(TAG, "  flash: %lu bytes written, %lu bytes read/copied through the native loops", (unsigned long)(t18_spi_bytes - sb0), (unsigned long)(t18_sx_bytes - sx0));
-                    sb0 = t18_spi_bytes; sx0 = t18_sx_bytes; }
+                    extern uint32_t t18_sx_bytes, t18_fp_calls; static uint32_t sx0, fp0;
+                    if (t18_spi_bytes != sb0 || t18_sx_bytes != sx0 || t18_fp_calls != fp0) ESP_LOGI(TAG, "  flash: %lu bytes written, %lu bytes read/copied through the native loops, %lu 2-byte writes through the native driver call", (unsigned long)(t18_spi_bytes - sb0), (unsigned long)(t18_sx_bytes - sx0), (unsigned long)(t18_fp_calls - fp0));
+                    sb0 = t18_spi_bytes; sx0 = t18_sx_bytes; fp0 = t18_fp_calls; }
                 {   extern uint32_t t18_io2_n[5], t18_dl_rounds, t18_spi_bytes; static uint32_t io0[5], dl0, sb0;
                     ESP_LOGI(TAG, "  slow accesses from translated code: msr %lu, stores %lu, flash loads %lu, RAM edge %lu, device loads %lu | radio delay rounds %lu | flash bytes %lu",
                              (unsigned long)(t18_io2_n[0] - io0[0]), (unsigned long)(t18_io2_n[1] - io0[1]), (unsigned long)(t18_io2_n[2] - io0[2]), (unsigned long)(t18_io2_n[3] - io0[3]), (unsigned long)(t18_io2_n[4] - io0[4]),
@@ -3584,10 +4230,10 @@ static void t18_emu_task(void *arg)
                     uint32_t ms = 0; for (int q = 0; q < 8; q++) ms += t18_mm_miss[q];
                     if (t18_memo_pc) ESP_LOGI(TAG, "  polling memo (%08lx): %lu passes replayed, %lu run, %lu recorded", (unsigned long)t18_memo_pc, (unsigned long)(t18_mm_hit - h0), (unsigned long)(ms - m0), (unsigned long)(t18_mm_rec - r0_));
                     h0 = t18_mm_hit; m0 = ms; r0_ = t18_mm_rec; }
-                if (t18_xjit_on) ESP_LOGI(TAG, "  translator: %lu new blocks, %lu k runs, %lu cache resets (translates after %lu visits) | FAST MENUS boosts %d (avg %d ms)",
+                if (t18_xjit_on) ESP_LOGI(TAG, "  translator: %lu new blocks, %lu k runs, %lu cache resets (translates after %lu visits) | FAST MENUS boosts %d (avg %d ms), save boosts %d",
                                           (unsigned long)(t18_xj_blocks - b0), (unsigned long)((t18_xj_runs - r0) / 1000), (unsigned long)(t18_xj_flushes - f0), (unsigned long)t18_xjit_hot(),
-                                          boosts, boosts ? (int)(boost_us / 1000 / boosts) : 0);
-                boosts = 0; boost_us = 0;
+                                          boosts, boosts ? (int)(boost_us / 1000 / boosts) : 0, sv_boosts);
+                boosts = 0; boost_us = 0; sv_boosts = 0;
                 b0 = t18_xj_blocks; r0 = t18_xj_runs; f0 = t18_xj_flushes; c0 = t18_xj_changed; }
 #ifdef T18_PROF_CC
             {   extern uint32_t t18_pcc[8], t18_pn, t18_hle_n; static uint32_t hn0;
@@ -3686,12 +4332,14 @@ static void t18_extra_cache_free(void) { for (int i = 0; i < s_xjx_n; i++) heap_
 static bool t18_start(const char *filename)
 {
     char path[160];
-    snprintf(path, sizeof path, "/sdcard/roms/%s", filename);
+    rom_path(path, sizeof path, filename);
     rom_display_name(filename, s_loading_name, sizeof s_loading_name);
     draw_loading(0);
     struct stat st;
-    if (stat(path, &st) != 0 || !rom_store_load(path, filename, (size_t)st.st_size)) {
-        ESP_LOGE(TAG, "Failed to load ROM: %s", path);
+    s_load_err = NULL;
+    if (stat(path, &st) != 0) LOAD_FAIL("FILE NOT FOUND");
+    if (s_load_err || !rom_store_load(path, filename, (size_t)st.st_size)) {
+        ESP_LOGE(TAG, "Failed to load ROM: %s (%s; PSRAM free %u KB)", path, s_load_err ? s_load_err : "?", (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
         show_error("CANNOT LOAD ROM", s_loading_name);
         return false;
     }
@@ -3728,15 +4376,16 @@ static bool t18_start(const char *filename)
     if (!s_t18rec_save) remove("/sdcard/snaps/t18_session.sav");
 #endif
     s_game_restored = t18g_load(sp);
+    skin_shell_prepare(filename);                  /* (the player's shell picture, while the loading screen is up) */
     loading_finish();
     if (xjit) t18_extra_cache();   /* (2026-12-03: after loading - the loading screen held ~16 KB of internal RAM) */
     t18_board_time();                              /* the game always starts at the real date and time */
     s_time_warp = 1;
     s_bar_hunger = s_bar_happy = s_bar_loc = s_bar_hmax = -1; s_bars_wait_frame = false; s_bars_shown_loc = 0;
-    s_bar_game = 0; s_bar_4u_fan = false; s_date = NULL; s_date_plus = false; s_pet_shift = 0; s_hexa = false;
+    s_bar_game = 5; s_date = NULL; s_date_plus = false; s_pet_shift = 0; s_hexa = false;   /* Meets/On bars (2026-12-05) */
     s_bezel_col = rom_info(filename)->m == M_MEETS ? RGB565(232, 196, 160) : RGB565(160, 206, 204);   /* provisional: peach / soft teal */
     s_shell_rom_col = s_bezel_col;
-    if (!s_shell_on) s_bezel_col = 0;
+    shell_load(filename);
     tone_reset();
     publish_cycles(0);
     s_game_hz = T18G_HZ;
@@ -3769,12 +4418,470 @@ static void t18_restart(void)                      /* RESTART ROM: the toy's res
     xTaskCreatePinnedToCore(t18_emu_task, "t18_task", 8192, NULL, 7, &s_emu_task_h, 1);
 }
 
+/* ---- CLASSIC TMGC (2026-12-06): the 1990s toys (E0C6200 core, classic_game.c). A tiny ROM (12-16 KB) read
+ * from the SD card into internal RAM; the game runs in 2 ms steps of its own time like the others, its LCD is
+ * drawn as a 128x128 picture so the shell, sizes, screenshots, battery and clock all work as for colour games. */
+static uint8_t *s_cls_rom;
+static const ClsInfo *s_cls_info;
+/* (QUICK KEYS, a CPU boost after key presses for P1-style toys, was tried 2026-12-06/07 and removed for now:
+ * inconsistent in menus.) */
+static void cls_tone(uint64_t ns, unsigned hz)
+{
+    tone_push(ns, hz);
+    if (hz) { s_cls_act = esp_timer_get_time(); s_cls_dark = false; }   /* a sound: SCREEN OFF wakes (the toy calls) */
+}
+static uint64_t s_cpic_since, s_cpic_last;
+static bool s_cpic_pend;
+static bool cls_step(uint32_t us)                 /* one step of the game; true when its picture changed */
+{
+    /* SCREEN OFF: a press while blanked only wakes the screen; any press counts as activity */
+    static uint8_t prev;
+    const uint8_t b = s_btn_mask;
+    s_cls_wake_hide &= b;                         /* (forgotten once released) */
+    if (b & ~prev) {
+        s_cls_act = esp_timer_get_time();
+        if (s_cls_dark) { s_cls_dark = false; s_cls_wake_hide |= b; ESP_LOGI(TAG, "SCREEN OFF: woken by a button"); }
+    }
+    prev = b;
+    cls_run_us(us, (uint8_t)(b & ~s_cls_wake_hide), cls_tone);
+    /* (2026-12-06, owner: P1 tears) the games draw a frame in bursts: P1 in two, ~20 ms apart (a real LCD is
+     * too slow to show the half-drawn state). Pass a picture on once the game has not drawn for 25 ms of
+     * game time, or after 100 ms of drawing without such a pause. */
+    const uint64_t gt = cls_time_ns();
+    const bool ch = cls_picture(&s_gram[0][0]);
+    if (ch) { if (!s_cpic_pend) s_cpic_since = gt; s_cpic_pend = true; s_cpic_last = gt; }
+    if (s_cpic_pend && (gt - s_cpic_last >= 25000000ULL || gt - s_cpic_since >= 100000000ULL)) {
+        s_cpic_pend = false;
+        xSemaphoreTake(s_ready_mtx, portMAX_DELAY);
+        memcpy(s_ready, s_gram, GRAM_W * GRAM_H * sizeof(uint16_t));
+        s_ready_new = true; s_ready_t = esp_timer_get_time();
+        xSemaphoreGive(s_ready_mtx);
+    }
+    if (!s_cls_act) s_cls_act = esp_timer_get_time();
+    if (s_cls_off_min && !s_cls_dark && esp_timer_get_time() - s_cls_act > s_cls_off_min * 60000000LL) {
+        s_cls_dark = true;
+        ESP_LOGI(TAG, "SCREEN OFF: no button for %d min, screen blanked (the game keeps running)", s_cls_off_min);
+    }
+    s_cls_scr_on = cls_screen_on() && !s_cls_dark;
+    publish_cycles(gt);
+    return ch;
+}
+/* D-Tector (2026-12-07, updated 2026-12-08 to Rurounik's R3c detector): its step counter, light sensor and trigger.
+ * Steps: the motion sensor's total acceleration (raw units squared, +/-4 g = 8192 per g) against a slowly following
+ * average (1/64 per sample, ~100 per second), smoothed (1/3); a rise above 6.5M after it has been calm again
+ * (below 2M) is one step, at most one per 220 ms. A gap of more than 150 ms in the samples starts it over (16
+ * warm-up samples). Each step goes to classic_game.c (cls_dt_step), which sends the toy its 3 pulses in game
+ * time. Light sensor / trigger: a finger on the left / right half of the screen (read in the game loop, s_dt_touch;
+ * classic_game.c turns them into the toy's Wave inputs). */
+typedef struct { int64_t base, filt, next, last; unsigned warm; bool armed; } DtSteps;
+static bool dt_step_sample(DtSteps *s, int64_t now, const int16_t a[3])
+{
+    const int64_t mag = (int64_t)a[0] * a[0] + (int64_t)a[1] * a[1] + (int64_t)a[2] * a[2];
+    if (!s->warm || now - s->last > 150000) { s->base = mag; s->filt = 0; s->warm = 1; s->armed = false; s->last = now; return false; }
+    s->last = now;
+    const int64_t diff = mag - s->base;
+    s->base += diff / 64;
+    s->filt += (diff - s->filt) / 3;
+    if (s->warm < 16) { s->warm++; return false; }
+    if (s->filt <= 2000000) s->armed = true;
+    if (s->armed && s->filt >= 6500000 && now >= s->next) { s->next = now + 220000; s->armed = false; return true; }
+    return false;
+}
+static volatile uint8_t s_dt_touch;               /* D-Tector: 16 = light sensor (left half), 32 = trigger (right) */
+static char s_fig_name[96];                        /* Tama-Go: the figure file on the toy (see figures_menu) */
+/* Tama-Go figures (2026-12-08): dumps of the figures' chips in SD:/dlc/TAMAGO (and its folders), .bin. A dump starts
+ * with AA 55 at offsets 1 and 17; dump tools add up to 64 bytes of text behind the chip (cut off, as Paramix does),
+ * and empty bytes at the end are not kept (the toy reads 0 there anyway). The figure on the toy is remembered per game
+ * (NVS settings "fg<fnv of the ROM file>" = its path under SD:/dlc/TAMAGO) and put back when the save loads or after
+ * RESTART: on the real toy it simply stays on. */
+#define FIG_DIR "/sdcard/dlc/TAMAGO"
+#define FIG_MAX (4u * 1024u * 1024u + 64u)
+static int fig_read(const char *rel, uint8_t **out, uint32_t *outlen)   /* 0 ok, 1 not a figure, 2 no memory, 3 read error */
+{
+    char path[160]; snprintf(path, sizeof path, FIG_DIR "/%s", rel);
+    struct stat sb;
+    if (stat(path, &sb) != 0) return 3;
+    if (sb.st_size < 64 || (uint32_t)sb.st_size > FIG_MAX) return 1;
+    uint32_t len = (uint32_t)sb.st_size;
+    uint8_t *buf = heap_caps_malloc(len, MALLOC_CAP_SPIRAM);
+    if (!buf) return 2;
+    FILE *f = fopen(path, "rb");
+    const bool rd = f && fread(buf, 1, len, f) == len;
+    if (f) fclose(f);
+    if (!rd || buf[1] != 0xAA || buf[2] != 0x55 || buf[17] != 0xAA || buf[18] != 0x55) { free(buf); return rd ? 1 : 3; }
+    uint32_t p2 = 1; while (p2 <= len / 2) p2 *= 2;
+    if (p2 >= 0x40000u && len - p2 <= 64u) len = p2;   /* (dump tool text behind the chip) */
+    while (len > 64 && !buf[len - 1]) len--;
+    *out = buf; *outlen = len;
+    return 0;
+}
+static void fig_key(char *k, size_t n, const char *romfile)
+{
+    snprintf(k, n, "fg%08lx", (unsigned long)rs_fnv((const uint8_t *)romfile, strlen(romfile)));
+}
+static void fig_remember(const char *rel)          /* NULL: no figure on the toy */
+{
+    nvs_handle_t nvs; char k[16]; fig_key(k, sizeof k, s_game_file);
+    if (nvs_open("settings", NVS_READWRITE, &nvs) != ESP_OK) return;
+    if (rel && rel[0]) nvs_set_str(nvs, k, rel); else nvs_erase_key(nvs, k);
+    nvs_commit(nvs); nvs_close(nvs);
+}
+static void fig_restore(const char *romfile)       /* (emulator stopped) the remembered figure back on the toy */
+{
+    s_fig_name[0] = 0;
+    if (!cls_has_figures()) return;
+    nvs_handle_t nvs; char k[16], rel[96]; size_t n = sizeof rel; bool have = false;
+    fig_key(k, sizeof k, romfile);
+    if (nvs_open("settings", NVS_READONLY, &nvs) == ESP_OK) { have = nvs_get_str(nvs, k, rel, &n) == ESP_OK; nvs_close(nvs); }
+    if (!have) return;
+    uint8_t *buf; uint32_t len;
+    const int e = fig_read(rel, &buf, &len);
+    if (e) { ESP_LOGW(TAG, "Figure %s not put back (%s)", rel, e == 3 ? "file not found" : e == 2 ? "no memory" : "not a figure"); return; }
+    cls_figure_now(buf, len);
+    snprintf(s_fig_name, sizeof s_fig_name, "%s", rel);
+    ESP_LOGI(TAG, "Figure %s put back on the toy", rel);
+}
+/* ---- Digimon battles (2026-12-08, Rurounik's design and link code; classic_game.c cls_dm_*): opponents are Children of
+ * the player's own Digimon ROMs V1-V4 (V1 Japan, or V1 ES when that is the one on the card). Building one runs its ROM
+ * for ~7 game minutes (a few seconds of ESP), so they are built once in the background when a Digimon game starts and
+ * kept in SD:/saves/digimon_opponents.bin (checked against each ROM's CRC). A touch on the screen while the player's
+ * Digimon waits for a connection (battle menu > connect) starts a battle against a random one of them. */
+#ifndef CLS_NAPS
+#define CLS_NAPS TL_DEVLOG                    /* classic power naps: developer builds only (not measured yet) */
+#endif
+#define CLS_NAP_MS 500
+static const uint32_t DM_CRC[4] = { 0x08ffac1bu, 0x19a9e54eu, 0x3000cf30u, 0x27df4fd6u };   /* V1 Japan, V2, V3, V4 */
+#define DM_CRC_V1ES 0xbd56e590u
+#define DM_CACHE "/sdcard/saves/digimon_opponents.bin"
+static char s_dm_path[4][160]; static uint32_t s_dm_crc[4];   /* (filled by cls_scan) */
+static uint8_t *s_dm_rom[4]; static uint8_t *s_dm_opp;          /* PSRAM: the opponents' ROMs, 8 states */
+static volatile bool s_dm_stop, s_dm_task_alive, s_dm_ready;
+typedef struct { char magic[4]; uint32_t ver, state_size, crc[4]; } DmCacheHdr;
+static void dm_prep_task(void *arg)
+{
+    const unsigned ss = cls_dm_state_size();
+    int64_t t0 = esp_timer_get_time();
+    bool have[4] = { 0 };
+    for (int i = 0; i < 4; i++) {
+        if (!s_dm_path[i][0]) continue;
+        uint8_t *r = heap_caps_malloc(16384, MALLOC_CAP_SPIRAM);
+        FILE *f = r ? fopen(s_dm_path[i], "rb") : NULL;
+        bool ok = f && fread(r, 1, 16384, f) == 16384;
+        if (f) fclose(f);
+        if (ok && cls_crc32(r, 16384) == s_dm_crc[i]) s_dm_rom[i] = r; else heap_caps_free(r);
+    }
+    FILE *f = fopen(DM_CACHE, "rb");
+    DmCacheHdr h;
+    if (f && fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, "TNDM", 4) && h.ver == 1 && h.state_size == ss) {
+        for (int i = 0; i < 4; i++)
+            if (s_dm_rom[i] && h.crc[i] == s_dm_crc[i] && fseek(f, (long)(sizeof h + 2 * i * ss), SEEK_SET) == 0
+                && fread(s_dm_opp + 2 * i * ss, ss, 2, f) == 2) have[i] = true;
+    }
+    if (f) fclose(f);
+    int made = 0;
+    for (int i = 0; i < 4 && !s_dm_stop; i++) {
+        if (!s_dm_rom[i] || have[i]) continue;
+        bool ok = cls_dm_make(s_dm_rom[i], 3, s_dm_opp + 2 * i * ss, &s_dm_stop) && cls_dm_make(s_dm_rom[i], 4, s_dm_opp + (2 * i + 1) * ss, &s_dm_stop);
+        if (!ok) { if (!s_dm_stop) ESP_LOGW(TAG, "Digimon battles: could not build the opponents from %s", s_dm_path[i]); continue; }
+        have[i] = true; made += 2;
+        /* kept on the SD card after each ROM (a short game does not lose what was built) */
+        DmCacheHdr w = { .magic = { 'T', 'N', 'D', 'M' }, .ver = 1, .state_size = ss };
+        for (int k = 0; k < 4; k++) w.crc[k] = have[k] ? s_dm_crc[k] : 0;
+        FILE *o = fopen(DM_CACHE ".tmp", "wb");
+        bool wok = o && fwrite(&w, sizeof w, 1, o) == 1 && fwrite(s_dm_opp, ss, 8, o) == 8;
+        if (o) wok = (fclose(o) == 0) && wok;
+        if (wok) { remove(DM_CACHE); wok = rename(DM_CACHE ".tmp", DM_CACHE) == 0; }
+        if (!wok) remove(DM_CACHE ".tmp");
+        ESP_LOGI(TAG, "Digimon battles: opponents from %s built (%lld ms so far)", s_dm_path[i], (esp_timer_get_time() - t0) / 1000);
+    }
+    for (int i = 0; i < 4; i++) if (s_dm_rom[i] && !have[i]) { heap_caps_free(s_dm_rom[i]); s_dm_rom[i] = NULL; }
+    int n = 0; for (int i = 0; i < 4; i++) n += have[i] ? 2 : 0;
+    if (!s_dm_stop) {
+        ESP_LOGI(TAG, "Digimon battles: %d opponents ready (%d built now, %lld ms)", n, made, (esp_timer_get_time() - t0) / 1000);
+        if (n) s_dm_ready = true;
+    }
+    s_dm_task_alive = false;
+    vTaskDelete(NULL);
+}
+static void dm_begin(const ClsInfo *ci)        /* (game start) build/load the opponents in the background */
+{
+    s_dm_ready = false; s_dm_stop = false;
+    if (ci->kind != CLS_DIGI) return;
+    bool any = false; for (int i = 0; i < 4; i++) any |= s_dm_path[i][0] != 0;
+    if (!any) { ESP_LOGI(TAG, "Digimon battles: no Digimon V1-V4 ROM found for opponents"); return; }
+    s_dm_opp = heap_caps_calloc(8, cls_dm_state_size(), MALLOC_CAP_SPIRAM);
+    if (!s_dm_opp) return;
+    s_dm_task_alive = true;
+    if (xTaskCreatePinnedToCore(dm_prep_task, "dm_prep", 4096, NULL, 2, NULL, 0) != pdPASS) s_dm_task_alive = false;
+}
+static void dm_end(void)                       /* (game stop, emulator stopped) */
+{
+    s_dm_stop = true;
+    while (s_dm_task_alive) vTaskDelay(pdMS_TO_TICKS(10));
+    s_dm_ready = false;
+    for (int i = 0; i < 4; i++) { heap_caps_free(s_dm_rom[i]); s_dm_rom[i] = NULL; }
+    heap_caps_free(s_dm_opp); s_dm_opp = NULL;
+}
+static void cls_emu_task(void *arg)
+{
+    int64_t last = esp_timer_get_time(), owed = 0, st_t0 = last, st_busy = 0;
+    uint64_t st_g0 = 0, ck_next = 0;
+    int64_t ck_t0 = 0; uint32_t ck_b0 = 0; bool ck_ok = false;
+    int64_t mot_next = 0, mot_idle = 0; uint8_t mot_keys = 0;
+    s_cpic_pend = false;
+    while (s_emu_running) {
+        int64_t now = esp_timer_get_time();
+        owed += (now - last) * 1000 * s_time_warp;
+        last = now;
+        if (owed > 2000000000LL) owed = 2000000000LL;          /* more than 2 s behind: give up the rest */
+        if (owed > 0) {
+            pm_hold(s_pm_emu, true);
+            while (owed > 0 && s_emu_running) {
+                uint32_t us = (uint32_t)(owed / 1000);
+                if (us == 0) break;
+                if (us > 2000) us = 2000;                       /* 2 ms steps: buttons and tones at the right time */
+                cls_step(us);
+                owed -= (int64_t)us * 1000;
+                if (esp_timer_get_time() - now > 20000) break;  /* yield at least every 20 ms */
+            }
+            st_busy += esp_timer_get_time() - now;
+            pm_hold(s_pm_emu, false);
+        }
+        if (cls_time_ns() >= ck_next) {
+            /* (2026-12-07) the game's clock follows the board time like the colour games: set once its clock runs
+             * after a start / save load / reset, and put back when the game changes it (classic_game.c). The board
+             * clock is read once a minute; in between it is counted on with the ESP timer. */
+            ck_next = cls_time_ns() + 1000000000ULL;
+            const int64_t tn = esp_timer_get_time();
+            if (!ck_t0 || tn - ck_t0 >= 60000000) { ck_ok = shared_time(&ck_b0); ck_t0 = tn; }
+            const uint32_t bnow = ck_b0 + (uint32_t)((tn - ck_t0) / 1000000);
+            const int board = ck_ok ? (int)(bnow % 86400) : -1;
+            if (ck_ok) {                                   /* (Connection v3 keeps a date too) */
+                struct tm bt; time_t tt = (time_t)bnow; gmtime_r(&tt, &bt);
+                cls_clock_date(bt.tm_mon + 1, bt.tm_mday);
+            } else cls_clock_date(0, 0);
+            int was = 0;
+            if (cls_clock_follow(board, &was))
+                ESP_LOGI(TAG, "Classic clock set to the board time %02d:%02d:%02d (the game had %02d:%02d:%02d)",
+                         board / 3600, board / 60 % 60, board % 60, was / 3600, was / 60 % 60, was % 60);
+        }
+        if (s_cls_info->motion) {
+            /* (2026-12-07) Tamaotch's shake activity: the motion sensor runs only while the game is in it (powered
+             * down again 2 s after), read every ~8 ms; a shake while the game listens becomes a burst of switch
+             * pulses (classic_game.c cls_shake). A and C together also shake (no sensor needed). */
+            const int64_t tn = esp_timer_get_time();
+            if (s_cls_info->motion == CLS_MOT_DTECT) {
+                /* D-Tector: the sensor runs the whole game (steps count also with the screen off), ~100 samples/s */
+                static DtSteps st; static unsigned steps;
+                if (!mot_next) { memset(&st, 0, sizeof st); steps = 0; }
+                if (tn >= mot_next) {
+                    mot_next = tn + 10000;
+                    int16_t a[3];
+                    if (motion_on() && motion_sample(a) && dt_step_sample(&st, tn, a)) {
+                        cls_dt_step();
+                        if (++steps <= 3) ESP_LOGI(TAG, "D-Tector: step %u sent to the game", steps);   /* (first few only) */
+                    }
+                }
+                cls_extra(s_dt_touch);
+                goto mot_done;
+            }
+            if (s_btn_mask != mot_keys) { mot_keys = s_btn_mask; motion_keys(); }
+            if (s_cls_info->motion == CLS_MOT_CASE) {
+                /* (2026-12-08, Rurounik's case tap) Angel, Morino, Umino: a tap on the case = the toy's 4th input
+                 * (K03, also A and C together). Sensor on while the game's screen is shown, ~100 samples/s. */
+                static unsigned taps;
+                if (!mot_next) taps = 0;
+                if (s_cls_dark) { if (!mot_idle) mot_idle = tn; else if (tn - mot_idle > 2000000) motion_off(); }
+                else {
+                    mot_idle = 0;
+                    if (tn >= mot_next) {
+                        mot_next = tn + 10000;
+                        if (motion_on() && motion_jolt(140) && !s_btn_mask) {
+                            cls_case_tap();
+                            if (++taps <= 3) ESP_LOGI(TAG, "Classic: case tap sent to the game");   /* (first few only) */
+                        }
+                    }
+                }
+                goto mot_done;
+            }
+            if (cls_motion_wanted()) {
+                mot_idle = 0;
+                if (tn >= mot_next) {
+                    mot_next = tn + 8000;
+                    if (motion_on() && motion_jolt(300) && !s_btn_mask && cls_motion_listening()) {
+                        cls_shake();
+                        ESP_LOGI(TAG, "Classic: shake sent to the game");
+                    }
+                }
+            } else if (!mot_idle) mot_idle = tn;
+            else if (tn - mot_idle > 2000000) motion_off();
+        mot_done:;
+        }
+        if (s_snap_req) { cls_snapshot(); s_snap_req = false; s_snap_done = true; }
+        if (s_emu_job) { s_emu_job(s_emu_job_arg); s_emu_job = NULL; s_emu_job_done = true; }
+        if (s_dm_ready) { s_dm_ready = false; cls_dm_set((const uint8_t *const *)s_dm_rom, s_dm_opp); }
+        {   int o, e = cls_dm_event(&o);
+            if (e == 1) ESP_LOGI(TAG, "Digimon battle: against a Child (species %d) from the Digimon V%d ROM", 3 + o % 2, 1 + o / 2);
+            else if (e) ESP_LOGI(TAG, "Digimon battle: link %s", e == 2 ? "finished (the game shows the result)" : "stopped");
+        }
+        now = esp_timer_get_time();
+        if (now - st_t0 >= 3000000) {
+            uint64_t g = cls_time_ns();
+            ESP_LOGI(TAG, "classic %s: realtime x%.2f | ESP busy %d%%", s_cls_info->name,
+                     (double)(g - st_g0) / 1000.0 / (double)(now - st_t0), (int)(100 * st_busy / (now - st_t0)));
+            st_t0 = now; st_g0 = g; st_busy = 0;
+        }
+#if CLS_NAPS
+        /* POWER SAVING (2026-12-08, TEST - developer builds only until measured on battery; after Rurounik's R3k
+         * idea): while SCREEN OFF has blanked the classic (low_power already allows light sleep), nap up to
+         * CLS_NAP_MS and then catch the game time up in one burst, like Meets/On. A key (key_isr), a job or a
+         * snapshot wakes it at once; a sound during the burst wakes the screen. Not for the D-Tector (its step
+         * counter samples the motion sensor all the time) or while a Digimon battle is on. */
+        if (s_pet_asleep && s_cls_dark && s_cls_info->motion != CLS_MOT_DTECT && cls_dm_status() != 2
+            && owed < 2000000LL && !s_emu_job && !s_snap_req && !s_dm_ready && s_emu_running) {
+            int64_t n0_ = esp_timer_get_time();
+            pm_hold(s_pm_emu, false);
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(CLS_NAP_MS));
+            s_nap_n++; s_nap_ms += (uint32_t)((esp_timer_get_time() - n0_) / 1000);
+            continue;
+        }
+#endif
+        vTaskDelay(1);
+    }
+    motion_off();
+    pm_hold(s_pm_emu, false);
+    s_emu_task_alive = false;
+    vTaskDelete(NULL);
+}
+static bool cls_start(const char *path, const char *filename, const ClsInfo *ci)
+{
+    snprintf(s_loading_name, sizeof s_loading_name, "%s", ci->name);
+    draw_loading(0);
+    s_cls_rom = heap_caps_malloc(ci->size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!s_cls_rom) s_cls_rom = heap_caps_malloc(ci->size, MALLOC_CAP_SPIRAM);
+    FILE *f = s_cls_rom ? fopen(path, "rb") : NULL;
+    bool ok = f && fread(s_cls_rom, 1, ci->size, f) == ci->size;
+    if (f) fclose(f);
+    if (ok) ok = cls_crc32(s_cls_rom, ci->size) == ci->crc;
+    if (!ok || !cls_open(ci, s_cls_rom)) {
+        ESP_LOGE(TAG, "Classic %s: could not load %s", ci->name, path);
+        heap_caps_free(s_cls_rom); s_cls_rom = NULL;
+        show_error("CANNOT LOAD ROM", ci->name);
+        return false;
+    }
+    pad_reset();
+    s_dt_touch = 0;
+    s_fig_name[0] = 0;                            /* (a new game starts without a figure) */
+    if (cls_pad_count() || ci->motion == CLS_MOT_DTECT || ci->kind == CLS_DIGI || (ci->kind == CLS_T7 && ci->size == 786432)) { s_touch_game = true; touch_enable(true); }   /* Yasashii: its
+                                                  * buttons can be tapped; D-Tector: light sensor / trigger */
+    cpal_load(filename);                          /* PALETTE (before the skin pictures: they use its paper / ink) */
+    skin_shell_prepare(filename);                 /* (first: reading it needs ~1.2 MB for a moment, which the 1.54 only
+                                                   * has before the classic pictures below are made) */
+    skin_classic_load(filename);                  /* the player's own screen / icons pictures, if any */
+    s_emu = NULL;
+    s_cls = true; s_cls_info = ci;
+    snprintf(s_game_file, sizeof s_game_file, "%s", filename);
+    char sp[160]; save_path(sp, sizeof sp, filename, ".sav");
+#if TL_DEVLOG
+    {   /* (developer builds, 2026-12-07) the classic save as it is loaded, to the Mac: "CLSB64" lines + FNV check */
+        static const char B[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        FILE *df = fopen(sp, "rb");
+        if (df) {
+            uint8_t in[57]; char out[80]; size_t n; uint32_t tot = 0, h = 2166136261u;
+            printf("CLSBEGIN %s\n", filename);
+            while ((n = fread(in, 1, sizeof in, df)) > 0) {
+                int o = 0;
+                for (size_t i = 0; i < n; i++) h = (h ^ in[i]) * 16777619u;
+                for (size_t i = 0; i < n; i += 3) {
+                    uint32_t v = (uint32_t)in[i] << 16 | (i + 1 < n ? (uint32_t)in[i + 1] << 8 : 0) | (i + 2 < n ? in[i + 2] : 0);
+                    out[o++] = B[v >> 18]; out[o++] = B[(v >> 12) & 63]; out[o++] = i + 1 < n ? B[(v >> 6) & 63] : '='; out[o++] = i + 2 < n ? B[v & 63] : '=';
+                }
+                out[o] = 0; printf("CLSB64 %s\n", out); tot += n;
+                vTaskDelay(pdMS_TO_TICKS(2));
+            }
+            fclose(df); printf("CLSEND %lu %08lx\n", (unsigned long)tot, (unsigned long)h);
+        }
+    }
+#endif
+    s_game_restored = cls_load(sp);
+    fig_restore(filename);                        /* (Tama-Go: the figure that was on the toy) */
+    loading_finish();
+    s_time_warp = 1;
+    s_bar_hunger = s_bar_happy = s_bar_loc = s_bar_hmax = -1; s_bars_wait_frame = false; s_bars_shown_loc = 0;
+    s_bar_game = 0; s_date = NULL; s_date_plus = false; s_pet_shift = 0; s_hexa = false;   /* (no status bars) */
+    s_bezel_col = RGB565(ci->r, ci->g, ci->b);
+    s_shell_rom_col = s_bezel_col;
+    shell_load(filename);
+    tone_reset();
+    publish_cycles(0);
+    s_game_hz = ci->osc3;
+    s_game_broken = false;
+    cls_force_picture();
+    cls_picture(&s_gram[0][0]);
+    memcpy(s_ready, s_gram, GRAM_W * GRAM_H * sizeof(uint16_t));
+    s_cls_dark = false; s_cls_act = esp_timer_get_time(); s_cls_wake_hide = 0;
+    s_ready_new = true; s_ready_t = 0; s_cls_scr_on = cls_screen_on();
+    game_display_begin();
+    ESP_LOGI(TAG, "Classic game %s (%s)%s | internal RAM free %u | PSRAM free %u KB, largest block %u KB", ci->name, filename,
+             s_game_restored ? " (from its save)" : " (fresh start)", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024), (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
+    s_btn_mask = 0;
+    s_emu_running = true;
+    s_emu_task_alive = true;
+    dm_begin(ci);                                 /* (Digimon: battle opponents, in the background) */
+    xTaskCreatePinnedToCore(cls_emu_task, "cls_task", 4096, NULL, 7, &s_emu_task_h, 1);
+    return true;
+}
+#if TL_DEVLOG || TL_RAMDUMP == 3
+static void cls_dm_child_dev(void)                 /* (developer test) Digimon: make the pet a Child to test battles */
+{
+    s_emu_running = false;
+    while (s_emu_task_alive) vTaskDelay(pdMS_TO_TICKS(5));
+    char sp[160], bk[160];
+    save_path(sp, sizeof sp, s_game_file, ".sav");
+    save_path(bk, sizeof bk, s_game_file, ".before-child.sav");
+    if (cls_snapshot() && save_write_snap(s_game_file) && copy_file(sp, bk) && cls_dm_test_child())
+        ESP_LOGW(TAG, "Digimon (test): pet made a Child with energy (save before it: %s)", bk);
+    else ESP_LOGW(TAG, "Digimon (test): could not save first - pet not changed");
+    s_emu_running = true;
+    s_emu_task_alive = true;
+    xTaskCreatePinnedToCore(cls_emu_task, "cls_task", 4096, NULL, 7, &s_emu_task_h, 1);
+}
+#endif
+static void cls_restart(void)                      /* RESTART ROM: the toy's reset (its RAM is lost, like taking the battery out) */
+{
+    s_emu_running = false;
+    while (s_emu_task_alive) vTaskDelay(pdMS_TO_TICKS(5));
+    if (s_cls_info && s_cls_info->kind == CLS_V3) {
+        /* (2026-12-08, after Rurounik's V3SaveFix / Enhanced08) Connection V3 keeps its pet in its EEPROM: after the
+         * toy's reset it shows the egg, B gives DOWNLOAD / RESET, and DOWNLOAD brings the pet back (Mac test
+         * tools/classic/gpl/v3rst2.c). The EEPROM may be a little behind, so the game is saved first and that save
+         * is also kept as saves/<rom>.before-restart.sav; if it cannot be saved, nothing is restarted. */
+        char sp[160], bk[160];
+        save_path(sp, sizeof sp, s_game_file, ".sav");
+        save_path(bk, sizeof bk, s_game_file, ".before-restart.sav");
+        if (cls_snapshot() && save_write_snap(s_game_file) && copy_file(sp, bk)) {
+            cls_reset();
+            ESP_LOGW(TAG, "RESTART ROM (Connection V3): saved first (copy %s); B on the egg, then DOWNLOAD, brings the pet back", bk);
+        } else ESP_LOGW(TAG, "RESTART ROM (Connection V3): could not save first - not restarted");
+    } else {
+        cls_reset();
+        ESP_LOGW(TAG, "RESTART ROM (classic)");
+        fig_restore(s_game_file);                 /* (Tama-Go: a figure stays on through the toy's reset) */
+    }
+    tone_reset();
+    publish_cycles(0);
+    s_emu_running = true;
+    s_emu_task_alive = true;
+    xTaskCreatePinnedToCore(cls_emu_task, "cls_task", 4096, NULL, 7, &s_emu_task_h, 1);
+}
+
 /* Load the ROM and start the emulator. Returns false (after showing why) if it could not. */
 static bool game_start(const char *filename)
 {
     if (rom_info(filename)->family == 3) return t18_start(filename);   /* Meets / On */
     char path[160];
-    snprintf(path, sizeof path, "/sdcard/roms/%s", filename);
+    rom_path(path, sizeof path, filename);
     rom_display_name(filename, s_loading_name, sizeof s_loading_name);
     draw_loading(0);
 
@@ -3783,9 +4890,10 @@ static bool game_start(const char *filename)
     rom_profile(filename, &s_emu->dev);
     /* osc3_hz stays at the real device clock set by the profile (do NOT override); 4U/4U+: 30 MHz */
 
+    s_load_err = NULL;
     uint8_t *rom_ptr = load_rom_storage(path, filename, s_emu->dev.rom_size, &s_rom_is_mmap);
     if (!rom_ptr) {
-        ESP_LOGE(TAG, "Failed to load ROM: %s (PSRAM free %u KB, largest block %u KB)", path, (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
+        ESP_LOGE(TAG, "Failed to load ROM: %s (%s; PSRAM free %u KB, largest block %u KB)", path, s_load_err ? s_load_err : "?", (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
                  (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
         s_emu = NULL;
         show_error("CANNOT LOAD ROM", s_loading_name);
@@ -3794,6 +4902,7 @@ static bool game_start(const char *filename)
     memset(s_gram, 0, GRAM_W * GRAM_H * sizeof(uint16_t));
     tc_init(s_emu, rom_ptr, s_gram, s_ovl_pool, OVL_SLOTS);
     rom_apply_map(s_emu);
+    rom_sig_compute(s_emu->dev.rom_size);
     s_emu->pg_base = s_pg_pool;
     tc_big_erase = s_pg_pool ? pg_big_erase : NULL;
     tc_ovl_evict = s_pg_pool ? pg_evict : NULL;
@@ -3864,6 +4973,7 @@ static bool game_start(const char *filename)
 #endif
     }
 #endif
+    skin_shell_prepare(filename);                  /* (the player's shell picture, while the loading screen is up) */
     loading_finish();                              /* before the game's clock is set (the wait does not cost game time) */
     s_rtc_wr_seen = g_tc_rtc_wr;
     s_time_warp = 1;
@@ -3874,8 +4984,8 @@ static bool game_start(const char *filename)
     s_hexa = rom_info(filename)->m == M_HEXA;
     {   RomModel m = rom_info(filename)->m;
         (void)m; RomModel b = rom_base(filename);   /* editions use their base model's bar art */
-        s_bar_game = b == M_PLUS && m != M_HEXA ? 1 : b == M_PS ? 2 : b == M_IDL ? 3 : (b == M_4UP || b == M_4U) ? 4 : 0;
-        s_bar_4u_fan = b == M_4U;   }   /* Hexagontchi: own stats ("work"), later */
+        s_bar_game = b == M_PLUS ? 1 : b == M_PS ? 2 : (b == M_IDL || b == M_ID) ? 3 : (b == M_4UP || b == M_4U) ? 4 : 0;
+        }   /* Hexagontchi: Plus Color's art (its WORK! box is pink too); iD: iD L's */
     /* bezel: a soft shell colour per toy */
     if (rom_is_plus(filename))                    s_bezel_col = RGB565(218, 170, 182);   /* pink */
     else if (rom_base(filename) == M_IDL) s_bezel_col = RGB565(150, 180, 210);   /* sky blue */
@@ -3884,7 +4994,7 @@ static bool game_start(const char *filename)
     else if (rom_is_4u(filename))                 s_bezel_col = RGB565(236, 184, 204);   /* soft pink (owner's pick A, 2026-11-22) */
     else                                                 s_bezel_col = RGB565(166, 196, 176);   /* mint */
     s_shell_rom_col = s_bezel_col;
-    if (!s_shell_on) s_bezel_col = 0;
+    shell_load(filename);
     s_date = find_game_date(s_emu);
     {
         uint32_t now_s;
@@ -3940,6 +5050,7 @@ static void game_stop(void)
     s_emu_running = false;
     while (s_emu_task_alive) vTaskDelay(pdMS_TO_TICKS(5));
     s_game_hz = 0;
+    s_audio_mode = CL_AUDIO_ORIGINAL;             /* (menus keep TamaNest's own sound) */
     tc_io_write_hook = NULL;
     tc_lcd_done_hook = NULL;
     tc_lcd_row_hook = NULL;
@@ -3963,6 +5074,15 @@ static void game_stop(void)
             if (!s_emu_buf) { ESP_LOGW(TAG, "MyMeets: emulator memory not back after the game: restarting"); vTaskDelay(pdMS_TO_TICKS(300)); esp_restart(); }
             s_bt_lent = false;
         }
+    }
+    skin_shell_free();
+    skin_classic_free();
+    if (s_touch_game) { touch_enable(false); s_touch_game = false; }
+    pad_sprites_free();
+    if (s_cls) {
+        dm_end(); cls_close(); heap_caps_free(s_cls_rom); s_cls_rom = NULL; s_cls = false; s_cls_scr_on = false;
+        ESP_LOGI(TAG, "Classic game ended: PSRAM free %u KB, largest block %u KB",
+                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024), (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
     }
     if (s_emu) {
         if (s_rom_in_store) { s_rom_in_store = false; rom_ram_free(); }   /* the ROM store stays mapped; overflow blocks freed */
@@ -4196,6 +5316,20 @@ static void rom_export(void)
 }
 
 static void vlcd_title(const char *title);
+/* SCREEN OFF (classic toys, 2026-12-07, owner): most classic toys never switch their LCD off, so TamaNest blanks the
+ * screen itself after this many minutes without a button press (0 = never). The game keeps running; the screen
+ * comes back on any button (that press is not passed to the game) or when the game makes a sound. Settings key
+ * "clsoff". */
+static void cls_off_step(void)
+{
+    static const int8_t STEPS[] = { 0, 1, 2, 5 };
+    int i = 0;
+    while (i < 3 && STEPS[i] != s_cls_off_min) i++;
+    s_cls_off_min = STEPS[(i + 1) % 4];
+    s_cls_act = esp_timer_get_time();
+    nvs_handle_t nvs;
+    if (nvs_open("settings", NVS_READWRITE, &nvs) == ESP_OK) { nvs_set_i32(nvs, "clsoff", s_cls_off_min); nvs_commit(nvs); nvs_close(nvs); }
+}
 static void fast_menus_toggle(void)
 {
     s_fast_menus = !s_fast_menus;
@@ -4210,6 +5344,7 @@ static bool rom_optimised(const char *file)
 {
     static const uint32_t OK[] = { 0x00C2F0ECu, 0x00C4215Eu, 0x024CAA72u, 0x024CA8FEu, 0x024FDFE6u, 0x024F6256u,
                                    0x024BD18Au, 0x024C14F6u, 0x00C907FAu, 0x00C939EAu, 0x024C680Au };   /* + iD L 15th/Spacy, iD, iD Melody, 4U (2026-11-23) */
+    if (rom_info(file)->m == M_ON) return true;   /* Tamagotchi On (Magic, Fairy, Wondergarden tested; the Meets is not yet) - 2026-12-05 */
     uint32_t rv = rom_info(file)->rv;
     for (size_t i = 0; i < sizeof OK / sizeof OK[0]; i++) if (OK[i] == rv) return true;
     return false;
@@ -4256,6 +5391,42 @@ static void game_loop(void)                       /* menus run at full speed; in
     game_loop_run();
     pm_hold(s_pm_ui, true);
 }
+/* Yasashii's six lamp buttons (2026-12-07, owner: touch + an A cursor; touch also on the 1.54). Touch: a finger on a
+ * button holds it down. Keys: A shows the cursor (a dark ring) and each A tap moves it on; A held PAD_HOLD_MS presses
+ * the marked button for as long as A stays down. The cursor hides after PAD_CURSOR_S without A. B = Select and
+ * C = Cancel go to the game as usual (classic_game.c). */
+#define PAD_HOLD_MS 350
+#define PAD_CURSOR_S 8
+static int s_pad_cur = -1, s_pad_last;
+static int64_t s_pad_a_down, s_pad_seen;
+static void pad_reset(void) { s_pad_cur = -1; s_pad_last = 0; s_pad_a_down = 0; if (s_cls) cls_set_pad(0, -1); pad_sprites_invalidate(); }
+static void pad_update(int64_t now, uint8_t keys)
+{
+    uint8_t down = 0;
+    int px, py;
+    if (s_touch_game && s_cls_scr_on && touch_panel(&px, &py)) {
+        const int k = pad_hit(px, py);
+        if (k >= 0) { down |= (uint8_t)(1u << k); s_pad_cur = -1; }   /* touching: no cursor needed */
+    }
+    const bool a = keys & 1;
+    if (a) {
+        if (!s_pad_a_down) s_pad_a_down = now;
+        if (s_pad_cur >= 0 && now - s_pad_a_down >= PAD_HOLD_MS * 1000LL) down |= (uint8_t)(1u << s_pad_cur);
+        s_pad_seen = now;
+    } else if (s_pad_a_down) {                       /* A released: a tap moves the cursor (or shows it) */
+        if (now - s_pad_a_down < PAD_HOLD_MS * 1000LL || s_pad_cur < 0)
+            s_pad_cur = s_pad_cur < 0 ? s_pad_last : (s_pad_cur + 1) % 6;
+        s_pad_a_down = 0; s_pad_seen = now;
+    }
+    if (s_pad_cur >= 0) { s_pad_last = s_pad_cur; if (!a && now - s_pad_seen > PAD_CURSOR_S * 1000000LL) s_pad_cur = -1; }
+    cls_set_pad(down, s_pad_cur);
+    static uint32_t seen = 0xFFFFFFFFu;            /* ask the display task to draw changed buttons */
+    uint8_t lamps, held; int cur;
+    cls_pad_state(&lamps, &held, &cur);
+    const uint32_t sig = lamps | (uint32_t)held << 8 | (uint32_t)(cur + 1) << 16;
+    if (sig != seen) { seen = sig; s_pad_redraw = true; }
+    if (s_pad_redraw) xSemaphoreGive(s_present_req);
+}
 static void game_loop_run(void)
 {
     int64_t last_frame = 0, last_change = 0, last_save = esp_timer_get_time();
@@ -4279,6 +5450,7 @@ static void game_loop_run(void)
     int64_t wake_press_t = 0;
     while (1) {
         keys_poll();
+        if (s_power_req) break;                    /* LCD 1.54 middle key held: leave (saved below), then power off */
         int64_t now = esp_timer_get_time();
         if (wake_check && now - loop_t0 > 400000) {
             wake_check = false;
@@ -4298,13 +5470,56 @@ static void game_loop_run(void)
         s_btn_mask = (uint8_t)((c_block ? (keys_game & ~4) : keys_game) | (now < wake_until ? 1 : 0)
                              | (care_c_from && now >= care_c_from && now < care_c_from + 150000 ? 4 : 0));   /* the C that closed a menu is not for the game */
         if (s_t18) kq_push(s_btn_mask);
+        if (s_cls && cls_pad_count()) { pad_update(now, keys_game); s_btn_mask &= (uint8_t)~1; }   /* A = the button cursor */
+        if (s_cls && s_cls_info && s_cls_info->motion == CLS_MOT_DTECT) {   /* D-Tector: a finger on the left half =
+                                                  * light sensor, right half = trigger (read every ~12 ms) */
+            static int64_t dt_next; int px, py; uint8_t t = 0;
+            if (now >= dt_next) {
+                dt_next = now + 12000;
+                if (touch_panel(&px, &py)) t = px < SCR_W / 2 ? 16 : 32;
+                if (t != s_dt_touch) { s_dt_touch = t; if (t) ESP_LOGI(TAG, "D-Tector: %s", t == 16 ? "light sensor" : "trigger"); }
+            }
+        }
+        if (s_cls && cls_has_bump()) {               /* Friends Bump: a tap (finger down, then up) while the game waits */
+            static int64_t fb_next; static bool fb_down;
+            if (now >= fb_next) {
+                fb_next = now + 12000;
+                int px, py; const bool down = touch_panel(&px, &py);
+                int ev; const int st = cls_bump(&ev);
+                if (fb_down && !down && st == 1) { cls_tap(); ESP_LOGI(TAG, "Friends Bump: tap"); }
+                fb_down = down;
+                if (ev) ESP_LOGI(TAG, "Friends Bump: %s", ev == 1 ? "exchange started" : ev == 2 ? "exchange finished (the game decides the reward)" : "exchange cancelled or timed out");
+                if (st) s_cls_act = esp_timer_get_time();   /* (SCREEN OFF waits while the Bump screen is up) */
+            }
+        }
+        if (s_cls && s_cls_info && s_cls_info->kind == CLS_DIGI) {   /* Digimon: a fresh touch while it waits for a
+                                                  * connection starts a battle (no keys held) */
+            static int64_t dm_next; static bool dm_armed;
+            if (now >= dm_next) {
+                dm_next = now + 12000;
+                int px, py; const bool down = s_cls_scr_on && touch_panel(&px, &py);
+                const int st = cls_dm_status();
+                if (st != 1) dm_armed = false;
+                else if (!down) dm_armed = true;
+                else if (dm_armed && !s_keys) { dm_armed = false; cls_dm_request(); ESP_LOGI(TAG, "Digimon: touch - looking for a battle"); }
+                if (st) s_cls_act = esp_timer_get_time();   /* (SCREEN OFF waits while connecting / battling) */
+            }
+        }
 #if TL_AUTOTEST
         if (s_autotest) {
             static int64_t at0; if (!at0) at0 = now;
             int64_t ms = (now - at0) / 1000;
+#if TL_AUTOTEST == 2
+            {   /* P's replay: 10 s no keys, then A and B in turns (held 400 ms, 300 ms apart), 40 s in all; never C */
+                int64_t q = ms - 15000, ph = q % 1400;
+                s_btn_mask = (q < 0 || q > 15000) ? 0 : ph < 400 ? 1 : (ph >= 700 && ph < 1100) ? 2 : 0;
+                if (ms > 40000) { at0 = 0; break; }
+            }
+#else
             s_btn_mask = (ms >= 3000 && (ms - 3000) % 1500 < 100) ? 4 : 0;
             if (s_t18) kq_push(s_btn_mask);
             if (ms > 33000) { at0 = 0; break; }
+#endif
         }
 #endif
         /* C button: held 2 s = quick menu (game keeps running); tap, then hold 2 s = save and back to the
@@ -4316,7 +5531,9 @@ static void game_loop_run(void)
                 c_last_down = c_down_since = now;
             } else if (now - c_down_since >= MENU_HOLD_MS * 1000LL) {
                 if (c_double) break;                      /* back to the ROM menu (saves) */
+                if (s_cls) pad_reset();                   /* (no finger / A held on a button while the menu is open) */
                 quick_menu();
+                s_cls_act = esp_timer_get_time();   /* (SCREEN OFF counts from leaving the quick menu) */
                 if (s_care_redraw) { s_care_redraw = false; care_c_from = esp_timer_get_time() + 300000; }
                 keys_poll();
                 qm_hold = s_keys;                         /* e.g. the B that chose SNAPSHOT / RESTART ROM */
@@ -4362,7 +5579,40 @@ static void game_loop_run(void)
         }
         if (battery_update()) { s_bat_redraw = true; xSemaphoreGive(s_present_req); }   /* checks every 10 s */
         if (s_bars_wait_frame && now - s_bars_wait_since > 3000000) { s_bars_wait_frame = false; s_bars_shown_loc = s_bar_loc; s_bars_redraw = true; xSemaphoreGive(s_present_req); }
-        if (s_bar_game && s_emu) {                    /* status bars: watch hunger / happiness */
+        if (s_bar_game == 5 && s_t18) {               /* Meets / On (2026-12-05): hunger / mood from the Param block */
+            static int64_t last_t18bar;
+            if (now - last_t18bar >= 250000) {
+                last_t18bar = now;
+                PetNow pn;
+                int h = -1, p = -1, hm = -1;
+                static int64_t unknown_since;
+                if (pet_now(&pn)) { h = pn.hun; p = pn.hap; hm = pn.hapmax; unknown_since = 0; }   /* egg / gone: no bars */
+                else {   /* the game clears its pet data for a moment while a scene loads: hide only after 3 s */
+                    if (!unknown_since) unknown_since = now;
+                    if (now - unknown_since < 3000000) { h = s_bar_hunger; p = s_bar_happy; }
+                }
+                if (hm > 0 && hm != s_bar_hmax) {
+                    ESP_LOGI(TAG, "Status bars: happiness maximum %d", hm);
+                    s_bar_hmax = hm; s_bars_redraw = true; xSemaphoreGive(s_present_req);
+                }
+                /* Away from home (2026-12-06, the owner's On Magic snapshots: home twice + backyard, three home menus,
+                 * store twice, park, Tama Hotel): the game is inside the outing or hotel call of its icon menu
+                 * (t18g_away: its return address on the stack) and the home room is not on screen (a byte that is 1
+                 * only while the room is shown - an old return address can stay on the stack after coming home; its
+                 * address is read from the game code, t18g_home_byte: On D75F, Meets / Some elsewhere). */
+                int loc = 0;
+                {   uint32_t hb = t18g_home_byte();
+                    if (hb && t18g_ram_rd(hb) == 0) loc = t18g_away() == 1;   }
+                if (h != s_bar_hunger || p != s_bar_happy || loc != s_bar_loc) {
+                    if (loc != s_bar_loc) ESP_LOGI(TAG, "Status bars: pet %s", loc ? "away from home (bars hidden)" : "at home");
+                    if (h != s_bar_hunger || p != s_bar_happy) ESP_LOGI(TAG, "Status bars: hunger %d, happiness %d", h, p);
+                    if (s_bar_loc >= 0 && loc != s_bar_loc) { s_bars_wait_frame = true; s_bars_wait_since = now; }   /* home <-> away */
+                    else if (s_bar_loc < 0) s_bars_shown_loc = loc;   /* first reading after the game started */
+                    s_bar_hunger = h; s_bar_happy = p; s_bar_loc = loc; s_bars_redraw = true; xSemaphoreGive(s_present_req);
+                }
+            }
+        }
+        if (s_bar_game && s_bar_game != 5 && s_emu) { /* status bars: watch hunger / happiness */
             static int64_t last_bar;
             if (now - last_bar >= 250000) {
                 last_bar = now;
@@ -4384,17 +5634,30 @@ static void game_loop_run(void)
                  * fixed place on the stack (A0RAM 0x4fcc = 0xc37d86 while out; home 0xc383ca, menus 0xc37d06 /
                  * 0xc37cda, events e.g. 0xc3824e). Only trusted when the bottom frame is the known main
                  * (0x4ffc = 0xc2f1a0), so another ROM version just keeps the bars on. */
+                /* Same method for every model (P's / iD L 2026-11-21; editions, 4U, iD, Melody, Hexagontchi 2026-12-05 from
+                 * the owner's home / out snapshots; each "out" return address checked in the ROM: it follows the same
+                 * call of the outing routine as in the model's other versions). main = the bottom frame (A0RAM 0x4ffc),
+                 * at = where the current top-level mode's return address sits, out = its value during any outing. */
+                static const struct { uint32_t main; uint16_t at; uint32_t out; } AWAY[] = {
+                    { 0x00c2f1a0, 0x4fcc, 0x00c37d86 },   /* Plus Color */
+                    { 0x00c42212, 0x4fc0, 0x00c4afc4 },   /* Hexagontchi */
+                    { 0x00c908b4, 0x4fcc, 0x00c07332 },   /* iD */
+                    { 0x00c93aa4, 0x4fcc, 0x00c0756e },   /* iD Lovely Melody */
+                    { 0x024cab2c, 0x4fd4, 0x02408334 },   /* iD L (English) */
+                    { 0x024bd244, 0x4fd4, 0x0240847e },   /* iD L 15th Anniversary */
+                    { 0x024c15b0, 0x4fd4, 0x0240843e },   /* iD L Princess Spacy */
+                    { 0x024fe0a0, 0x4f3c, 0x0240c08a },   /* P's */
+                    { 0x024c68c4, 0x4f3c, 0x0240b17a },   /* 4U */
+                    { 0x024f6310, 0x4f3c, 0x0240b23e },   /* 4U+ (TamaDepa, park) */
+                };
                 const uint8_t *st = s_emu->a0ram;
-                uint32_t ret = st[0x4fcc] | st[0x4fcd] << 8 | st[0x4fce] << 16 | (uint32_t)st[0x4fcf] << 24;
                 uint32_t top = st[0x4ffc] | st[0x4ffd] << 8 | st[0x4ffe] << 16 | (uint32_t)st[0x4fff] << 24;
                 int loc = 0;                              /* 1 = away */
-                if (s_bar_game == 1) loc = top == 0x00c2f1a0 && ret == 0x00c37d86;
-                else {   /* P's / iD L (2026-11-21, same method): one "going out" routine for every destination */
-                    const int o = s_bar_game == 2 || s_bar_game == 4 ? 0x4f3c : 0x4fd4;
+                for (size_t k = 0; k < sizeof AWAY / sizeof AWAY[0]; k++) if (AWAY[k].main == top) {
+                    const int o = AWAY[k].at;
                     uint32_t r2 = st[o] | st[o + 1] << 8 | st[o + 2] << 16 | (uint32_t)st[o + 3] << 24;
-                    if (s_bar_game == 2) loc = top == 0x024fe0a0 && r2 == 0x0240c08a;   /* P's: A0RAM 0x4f3c */
-                    else if (s_bar_game == 4) loc = top == 0x024f6310 && r2 == 0x0240b23e;   /* 4U+: A0RAM 0x4f3c (TamaDepa, park) */
-                    else loc = top == 0x024cab2c && r2 == 0x02408334;                   /* iD L: A0RAM 0x4fd4 */
+                    loc = r2 == AWAY[k].out;
+                    break;
                 }
                 {   /* happiness maximum: grows with medals / Happy Symbols / puzzle pieces (CARE table) */
                     const CareInfo *c = care_find(s_emu);
@@ -4477,7 +5740,25 @@ static void game_loop_run(void)
             else if (now - low_since >= 15000000) { s_low_exit = true; break; }   /* save and ask to charge */
         } else low_since = 0;
         if (s_pet_asleep && s_keys && s_emu_task_h) xTaskNotifyGive(s_emu_task_h);   /* a key: wake the napping emulator */
-        if (now - last_save >= SAVE_EVERY_S * 1000000LL) {   /* periodic save: snapshot between run chunks */
+#if TL_DEVLOG && TL_AUTOSAV
+        {   /* (2026-12-06 dev) extra saves every 15 s to saves/<rom>_auto_N.sav (8 in turn), for replaying a moment of play */
+            static int64_t last_auto; static int auto_n;
+            if (!last_auto) last_auto = now;
+            if (s_emu && !s_autotest && now - last_auto >= 15000000LL) {
+                last_auto = now;
+                s_snap_done = false; s_snap_req = true;
+                for (int i = 0; i < 100 && !s_snap_done; i++) vTaskDelay(pdMS_TO_TICKS(2));
+                s_snap_req = false;
+                if (s_snap_done) {
+                    char ap[160]; save_path(ap, sizeof ap, s_game_file, "");
+                    char ap2[180]; snprintf(ap2, sizeof ap2, "%s_auto_%d.sav", ap, auto_n);
+                    s_save_alt = ap2; save_write_snap(s_game_file); s_save_alt = NULL;
+                    auto_n = (auto_n + 1) & 7;
+                }
+            }
+        }
+#endif
+        if (now - last_save >= SAVE_EVERY_S * 1000000LL && !s_autotest) {   /* periodic save: snapshot between run chunks */
             last_save = now;
             s_snap_done = false; s_snap_req = true;
             for (int i = 0; i < 100 && !s_snap_done; i++) vTaskDelay(pdMS_TO_TICKS(2));
@@ -4500,8 +5781,9 @@ static void game_loop_run(void)
     while (s_presenting) vTaskDelay(pdMS_TO_TICKS(2));
     s_emu_running = false;
     while (s_emu_task_alive) vTaskDelay(pdMS_TO_TICKS(5));
-    if (s_emu) { snap_capture(); save_write_snap(s_game_file); }
+    if (s_emu && !s_autotest) { snap_capture(); save_write_snap(s_game_file); }
     else if (s_t18 && !s_autotest && t18g_snapshot()) save_write_snap(s_game_file);
+    else if (s_cls && cls_snapshot()) save_write_snap(s_game_file);
     if (s_emu && s_export_req && !s_game_broken) { force_game_save(s_emu); rom_export(); }   /* .sav above keeps the state from before */
     s_export_req = false; s_quit_req = false;
     s_shot_at = 0; s_shot_show = 0; s_shot_req_grab = false; s_shot_grabbed = false;   /* no screenshot countdown left over */
@@ -4514,32 +5796,79 @@ static void game_loop_run(void)
 /* Launcher menu                                                                                     */
 /* ------------------------------------------------------------------------------------------------ */
 
-#define MAX_ROMS 32
+#define MAX_ROMS 64                              /* (32 before 2026-12-06) */
 static EXT_RAM_BSS_ATTR char s_rom_file[MAX_ROMS][64];
 static EXT_RAM_BSS_ATTR char s_rom_name[MAX_ROMS][24];
+static EXT_RAM_BSS_ATTR char s_rom_dir[MAX_ROMS][24];   /* its folder inside roms/ ("" = roms/ itself) */
 static int s_rom_count;
 
-static void scan_roms(void)
+/* ROM FOLDERS (2026-12-06, owner): roms/ may hold one level of folders, named as the player likes. Everything that
+ * remembers a game (saves, ROM store, pins, shell colour, notices) uses the file NAME only, so moving a file between
+ * folders changes nothing; the same name in two folders: the first one found is used. */
+static void rom_path(char *out, size_t n, const char *file)
 {
-    s_rom_count = 0;
-    DIR *dir = opendir("/sdcard/roms");
+    for (int i = 0; i < s_rom_count; i++)
+        if (!strcmp(s_rom_file[i], file)) {
+            if (s_rom_dir[i][0]) snprintf(out, n, "/sdcard/roms/%s/%s", s_rom_dir[i], file);
+            else snprintf(out, n, "/sdcard/roms/%s", file);
+            return;
+        }
+    static const char *const STD[] = { "COLOR", "ID", "IDL", "PS", "4U", "4UPLUS", "ON" };   /* not listed (yet): roms/, then the usual folders */
+    struct stat st;
+    snprintf(out, n, "/sdcard/roms/%s", file);
+    if (stat(out, &st) == 0) return;
+    for (size_t i = 0; i < sizeof STD / sizeof STD[0]; i++) {
+        snprintf(out, n, "/sdcard/roms/%s/%s", STD[i], file);
+        if (stat(out, &st) == 0) return;
+    }
+    snprintf(out, n, "/sdcard/roms/%s", file);
+}
+static bool rom_listed(const char *file)
+{
+    for (int i = 0; i < s_rom_count; i++) if (!strcasecmp(s_rom_file[i], file)) return true;
+    return false;
+}
+static void scan_dir(const char *sub)              /* "" = roms/ itself; its folders are read after its files */
+{
+    char dp[96];
+    if (sub[0]) snprintf(dp, sizeof dp, "/sdcard/roms/%s", sub); else snprintf(dp, sizeof dp, "/sdcard/roms");
+    DIR *dir = opendir(dp);
     if (!dir) return;
+    static EXT_RAM_BSS_ATTR char subs[16][24];
+    int nsub = 0;
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL && s_rom_count < MAX_ROMS) {
         if (ent->d_name[0] == '.') continue;
         size_t len = strlen(ent->d_name);
+        if (ent->d_type == DT_DIR) {
+            if (ent->d_name[0] == '_') continue;     /* (folders starting with _ are the player's own, e.g. _old) */
+            if (!sub[0] && nsub < 16 && len < sizeof subs[0]) snprintf(subs[nsub++], sizeof subs[0], "%s", ent->d_name);
+            continue;
+        }
         if (len < 5 || len >= sizeof s_rom_file[0]) continue;
-        if (strcasecmp(ent->d_name + len - 4, ".bin") != 0) {
+        if (strcasecmp(ent->d_name + len - 4, ".bin") == 0) {   /* (2026-12-06: small files are classics - CLASSIC TMGC) */
+            char p[300]; struct stat st;
+            snprintf(p, sizeof p, "%s/%s", dp, ent->d_name);
+            if (stat(p, &st) == 0 && st.st_size < 1024 * 1024) continue;
+        } else {
             if (strcasecmp(ent->d_name + len - 4, ".sav") != 0) continue;
             char p[300];                            /* .sav: only a ROM image exported by TamaEmu / Paramix */
-            snprintf(p, sizeof p, "/sdcard/roms/%s", ent->d_name);
+            snprintf(p, sizeof p, "%s/%s", dp, ent->d_name);
             if (!rom_image_file(p)) continue;
         }
+        if (rom_listed(ent->d_name)) { ESP_LOGW(TAG, "ROM %s/%s: a file with this name is already listed - skipped", dp, ent->d_name); continue; }
         snprintf(s_rom_file[s_rom_count], sizeof s_rom_file[0], "%s", ent->d_name);
-        rom_display_name(ent->d_name, s_rom_name[s_rom_count], sizeof s_rom_name[0]);
+        snprintf(s_rom_dir[s_rom_count], sizeof s_rom_dir[0], "%s", sub);
         s_rom_count++;
     }
     closedir(dir);
+    for (int i = 0; i < nsub; i++) scan_dir(subs[i]);
+}
+static void scan_roms(void)
+{
+    s_rom_count = 0;
+    scan_dir("");
+    for (int i = 0; i < s_rom_count; i++) rom_display_name(s_rom_file[i], s_rom_name[i], sizeof s_rom_name[0]);
     {   /* stored ROMs whose files are gone free their space (2026-11-22) */
         static uint32_t ids[MAX_ROMS];
         for (int i = 0; i < s_rom_count; i++) ids[i] = rs_fnv((const uint8_t *)s_rom_file[i], strlen(s_rom_file[i]));
@@ -4557,6 +5886,8 @@ static void scan_roms(void)
             char tf[sizeof s_rom_file[0]], tn[sizeof s_rom_name[0]];
             memcpy(tf, s_rom_file[j], sizeof tf); memcpy(s_rom_file[j], s_rom_file[j - 1], sizeof tf); memcpy(s_rom_file[j - 1], tf, sizeof tf);
             memcpy(tn, s_rom_name[j], sizeof tn); memcpy(s_rom_name[j], s_rom_name[j - 1], sizeof tn); memcpy(s_rom_name[j - 1], tn, sizeof tn);
+            char td[sizeof s_rom_dir[0]];
+            memcpy(td, s_rom_dir[j], sizeof td); memcpy(s_rom_dir[j], s_rom_dir[j - 1], sizeof td); memcpy(s_rom_dir[j - 1], td, sizeof td);
         }
     /* Same model more than once (e.g. an English and a Japanese dump - their code fingerprints are identical,
      * only text and pictures differ): add the language from the file name, so the rows can be told apart
@@ -4573,6 +5904,7 @@ static void scan_roms(void)
         for (char *t = strtok(base, "_- ."); t; t = strtok(NULL, "_- ."))
             if (!strcmp(t, "en") || !strcmp(t, "eng") || !strcmp(t, "english")) lang = "EN";
             else if (!strcmp(t, "jp") || !strcmp(t, "jpn") || !strcmp(t, "ja") || !strcmp(t, "japan") || !strcmp(t, "japanese")) lang = "JP";
+            else if (!strcmp(t, "ko") || !strcmp(t, "kor") || !strcmp(t, "korea") || !strcmp(t, "korean")) lang = "KO";
         if (lang && strlen(s_rom_name[i]) + 3 < sizeof s_rom_name[0]) { strcat(s_rom_name[i], " "); strcat(s_rom_name[i], lang); }
     }
     ESP_LOGI(TAG, "Found %d ROM(s) in /sdcard/roms", s_rom_count);
@@ -4594,10 +5926,13 @@ static int clock_minute(void)                     /* minutes since midnight, -1 
 static void vlcd_clock(void)
 {
     int m = clock_minute();
+#if TL_MENUSHOT
+    m = 10 * 60 + 24;                              /* README screenshots: 10:24 AM like the older pictures */
+#endif
     s_clock_shown = m;
     vlcd_topbar();                                /* band first (clock and battery are drawn on it) */
-    if (m < 0) vlcd_text(13, BAT_Y / 3 + 2, "--:--", topbar_ink());
-    else vlcd_time12(13, BAT_Y / 3 + 2, m / 60, m % 60, topbar_ink());   /* 12 h, small AM/PM */
+    if (m < 0) vlcd_text(CLK_VX, BAT_Y / 3 + 2, "--:--", topbar_ink());
+    else vlcd_time12(CLK_VX, BAT_Y / 3 + 2, m / 60, m % 60, topbar_ink());   /* 12 h, small AM/PM */
 }
 
 /* Menu title (owner 2026-11-22, option T2): mid-shade band from under the top bar down to the line, dark text. */
@@ -4662,11 +5997,15 @@ static void draw_list(const char *title, const char *const *items, int n, int se
             snprintf(first, sizeof first, "%.*s", (int)(nl - items[top + i]), items[top + i]);
             vlcd_text(4, y + 2, first, on ? 2 : 1);
             {   unsigned char c0 = (unsigned char)items[top + i][0];   /* under the label text after an icon, else a small indent */
-                vlcd_text(c0 < 32 || c0 > 126 ? 20 : 12, y + 2 + LIST_PITCH, nl + 1, on ? 2 : 1); }
+                vlcd_text(c0 < 32 || c0 > 126 || c0 == ' ' ? 20 : 12, y + 2 + LIST_PITCH, nl + 1, on ? 2 : 1); }   /* ("  TEXT": under the text too) */
             extra++;
             continue;
         }
         vlcd_text(4, y + 2, items[top + i], on ? 2 : 1);
+        if (top + i < s_list_swatch) {             /* a sample of the colour: framed box at the right */
+            const int ci = s_list_swatch_two ? (top + i ? 3 : 0) : top + i;
+            vlcd_rect(VL - 34, y + 1, 26, 10, 2); vlcd_rect(VL - 33, y + 2, 24, 8, (uint8_t)(XCP0 + ci));
+        }
         if (on && s_list_right && s_list_right[top + i] && s_list_right[top + i][0] &&   /* highlighted row only, */
             4 + (int)strlen(items[top + i]) * 8 + 4 <= VL - 4 - vlcd_small_digits(0, 0, s_list_right[top + i], 0, true)) {   /* if it fits */
             int w = vlcd_small_digits(0, 0, s_list_right[top + i], 0, true);
@@ -4688,6 +6027,9 @@ static void draw_list(const char *title, const char *const *items, int n, int se
     vlcd_clock();
     vlcd_battery();
     vlcd_present();
+#if TL_MENUSHOT
+    s_mshot_ov = s_ov_text; s_mshot_ox = s_ov_x; s_mshot_oy = s_ov_y;
+#endif
     s_ov_text = NULL; s_ov_x = -1;                 /* a big title (vlcd_title) is only for this screen */
 }
 
@@ -4717,6 +6059,7 @@ static int run_list_refresh(const char *title, const char *const *items, int n, 
         }
         if (redraw) { draw_list(title, items, n, sel, top); redraw = false; }
         uint8_t down = keys_poll();
+        if (s_power_req) { *sel_io = sel; return -1; }   /* in a game's quick menu: close it, the game loop leaves */
         static int64_t a_t, a_rep;                    /* hold A to scroll (long lists: ROMs, DLC) */
         int64_t tnow = esp_timer_get_time();
         if (down & 1) { a_t = tnow; a_rep = tnow + 450000; }
@@ -4737,6 +6080,18 @@ static int run_list(const char *title, const char *const *items, int n, int sel)
 
 /* Screen brightness in percent (10..100), remembered in NVS: s_brightness (declared at the top). */
 
+static const char *const ORIENT_NAME[4] = { "TOP", "BOTTOM", "LEFT", "RIGHT" };
+/* Turn the picture so it is upright with the keys where s_flip says. ROTATE_270 is the normal way up (keys on top),
+ * ROTATE_90 the half turn; ROTATE_0 / ROTATE_180 are the quarter turns (MADCTL on the 2.16, the ST7789's own
+ * turn on the 1.54). */
+static void orient_apply(void)
+{
+    static const bsp_display_rotation_t ROT[4] = { BSP_DISPLAY_ROTATE_270, BSP_DISPLAY_ROTATE_90,
+                                                    BSP_DISPLAY_ROTATE_0, BSP_DISPLAY_ROTATE_180 };
+    bsp_display_rotation_set(ROT[s_flip]);
+    ESP_LOGI(TAG, "Buttons: %s", ORIENT_NAME[s_flip]);
+}
+
 static void brightness_load_apply(void)
 {
     nvs_handle_t nvs;
@@ -4746,29 +6101,40 @@ static void brightness_load_apply(void)
         if (nvs_get_i32(nvs, "sound", &v) == ESP_OK && v >= 0 && v <= 100) s_sound = (int)v;
         if (nvs_get_i32(nvs, "colour", &v) == ESP_OK && v >= 50 && v <= SAT_MAX) s_colour = (int)v;
         if (nvs_get_i32(nvs, "lcdlook", &v) == ESP_OK) s_lcd_look = v != 0;
-        if (nvs_get_i32(nvs, "flip", &v) == ESP_OK) s_flip = v != 0;
+        {   /* the THEME is stored by name (NVS "themename"), so the list can be reordered or grown freely */
+            char tn[16]; size_t tl = sizeof tn;
+            if (nvs_get_str(nvs, "themename", tn, &tl) == ESP_OK)
+                for (int i = 0; i < THEME_N; i++) if (!strcmp(THEMES[i].n, tn)) { s_theme = i; theme_apply(); break; }
+        }
+        if (nvs_get_i32(nvs, "flip", &v) == ESP_OK && v >= 0 && v <= 3) s_flip = (int)v;
         if (nvs_get_i32(nvs, "drawmode", &v) == ESP_OK && v >= 0 && v <= 2) s_draw_mode = (int)v;
         if (nvs_get_i32(nvs, "gclock", &v) == ESP_OK) s_game_clock = v != 0;
         if (nvs_get_i32(nvs, "fastmenu", &v) == ESP_OK) s_fast_menus = v != 0;
+        if (nvs_get_i32(nvs, "clsoff", &v) == ESP_OK && (v == 0 || v == 1 || v == 2 || v == 5)) s_cls_off_min = (int)v;
         if (nvs_get_i32(nvs, "shell", &v) == ESP_OK) s_shell_on = v != 0;
         if (nvs_get_i32(nvs, "batshow", &v) == ESP_OK) s_battery_on = v != 0;
+        if (nvs_get_i32(nvs, "gclock_sk", &v) == ESP_OK) s_gclock_sk = v != 0;
+        if (nvs_get_i32(nvs, "bat_sk", &v) == ESP_OK) s_bat_sk = v != 0;
         if (nvs_get_i32(nvs, "bars", &v) == ESP_OK) s_bars_on = v != 0;
         if (nvs_get_i32(nvs, "romorder", &v) == ESP_OK && v >= 0 && v <= 2) s_rom_order = (int)v;
+        if (nvs_get_i32(nvs, "romsort", &v) == ESP_OK && v >= 0 && v <= 2) s_rom_sort = (int)v;
         if (nvs_get_i32(nvs, "menubar", &v) == ESP_OK && v >= 0 && v <= 5) s_menu_bar = (int)v;
         if (nvs_get_i32(nvs, "loader", &v) == ESP_OK && v >= 0 && v <= 1) s_loader = (int)v;
         if (nvs_get_i32(nvs, "size", &v) == ESP_OK && (v == 12 || v == 14 || v == 15)) s_size_q = (int)v;   /* (3.25x was dropped) */
         nvs_close(nvs);
     }
-    bsp_display_brightness_set(s_brightness);
+    if (!s_boot_dark) bsp_display_brightness_set(s_brightness);   /* (at start-up: after the first frame, see vlcd_present) */
     colour_lut_build();
-    if (s_flip) bsp_display_rotation_set(BSP_DISPLAY_ROTATE_90);   /* MADCTL 0x60: the default 0xA0 turned 180 */
+    if (s_flip != OR_TOP) orient_apply();
     size_tables();
 }
 
+static void save_flag(const char *key, int v);
 static void game_clock_toggle(void)
 {
-    s_game_clock = !s_game_clock;
     s_clock_redraw = true;
+    if (s_shell_pic) { s_gclock_sk = !s_gclock_sk; save_flag("gclock_sk", s_gclock_sk); return; }
+    s_game_clock = !s_game_clock;
     nvs_handle_t nvs;
     if (nvs_open("settings", NVS_READWRITE, &nvs) == ESP_OK) { nvs_set_i32(nvs, "gclock", s_game_clock); nvs_commit(nvs); nvs_close(nvs); }
 }
@@ -4778,10 +6144,849 @@ static void save_flag(const char *key, int v)
     nvs_handle_t nvs;
     if (nvs_open("settings", NVS_READWRITE, &nvs) == ESP_OK) { nvs_set_i32(nvs, key, v); nvs_commit(nvs); nvs_close(nvs); }
 }
-static void shell_toggle(void) { s_shell_on = !s_shell_on; s_bezel_col = s_shell_on ? s_shell_rom_col : 0; save_flag("shell", s_shell_on); }
-static void battery_toggle(void) { s_battery_on = !s_battery_on; save_flag("batshow", s_battery_on); }
+/* SHELL colour (issue #12, 2026-12-06): AUTO = the toy's own colour, OFF = black, or one of these. Chosen per game
+ * (NVS settings "sh<fnv of the file name>"); a game without its own choice follows the old SHELL ON/OFF ("shell").
+ * Light and middle shades only: the battery outline and border clock are printed in a darker shade of the shell. */
+static const struct { const char *n; uint16_t c; } SHELLS[] = {
+    { "PINK",     RGB565(218, 170, 182) }, { "ROSE",     RGB565(236, 184, 204) }, { "CORAL",  RGB565(232, 162, 146) },
+    { "PEACH",    RGB565(232, 196, 160) }, { "BUTTER",   RGB565(226, 208, 150) }, { "LIME",   RGB565(196, 216, 150) },
+    { "MINT",     RGB565(166, 196, 176) }, { "TEAL",     RGB565(160, 206, 204) }, { "SKY",    RGB565(150, 180, 210) },
+    { "BLUE",     RGB565(140, 160, 214) }, { "LAVENDER", RGB565(190, 176, 212) }, { "LILAC",  RGB565(214, 182, 220) },
+    { "CREAM",    RGB565(236, 228, 208) }, { "SILVER",   RGB565(190, 192, 198) }, { "SLATE",  RGB565(128, 138, 156) },
+    { "BERRY",    RGB565(200, 80, 122) },  { "SEA GLASS", RGB565(127, 209, 195) },   /* (added 2026-12-06, owner; new ones go at the end: games store the index) */
+};
+#define SHELL_NB (2 + (int)(sizeof SHELLS / sizeof SHELLS[0]))   /* AUTO, OFF and the built-in colours */
+/* The player's own colours (2026-12-06): SD:/shells.txt, one per line "NAME=#RRGGBB" (also "NAME = RRGGBB" or
+ * "NAME #RRGGBB"); lines starting with # or ; are notes. Read when a game starts and when SHELL opens, so a file
+ * copied over Wi-Fi shows up without a restart. A game that uses one stores the colour itself (0x10000 | RGB565),
+ * so editing the file never switches it to another colour. */
+#define SHELL_CUST_MAX 24
+static struct { char n[11]; uint16_t c; } s_shell_cust[SHELL_CUST_MAX];
+static int s_shell_cust_n;
+#define SHELL_N (SHELL_NB + s_shell_cust_n)
+static void shells_read(void)
+{
+    s_shell_cust_n = 0;
+    FILE *f = fopen("/sdcard/shells.txt", "r");
+    if (!f) return;
+    char line[96];
+    while (s_shell_cust_n < SHELL_CUST_MAX && fgets(line, sizeof line, f)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t' || (unsigned char)*p == 0xEF || (unsigned char)*p == 0xBB || (unsigned char)*p == 0xBF) p++;   /* (UTF-8 mark) */
+        if (*p == '#' || *p == ';' || *p == '\r' || *p == '\n' || !*p) continue;
+        char *e = p + strlen(p);
+        while (e > p && (e[-1] == '\r' || e[-1] == '\n' || e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+        if (e - p < 7) continue;
+        char *hx = e - 6;                          /* the last 6 characters: RRGGBB */
+        unsigned rgb = 0; bool ok = true;
+        for (int i = 0; i < 6; i++) { int c = hx[i], d = c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; if (d < 0) ok = false; rgb = rgb << 4 | (unsigned)(d < 0 ? 0 : d); }
+        if (!ok) continue;
+        char *ne = hx;
+        if (ne > p && ne[-1] == '#') ne--;
+        while (ne > p && (ne[-1] == ' ' || ne[-1] == '\t' || ne[-1] == '=' || ne[-1] == ':')) ne--;
+        if (ne == p) continue;                     /* no name */
+        int k = 0;
+        for (char *q = p; q < ne && k < 10; q++) {
+            unsigned ch = (unsigned char)toupper((unsigned char)*q);
+            s_shell_cust[s_shell_cust_n].n[k++] = (char)(ch >= 32 && ch <= 95 ? ch : '?');
+        }
+        s_shell_cust[s_shell_cust_n].n[k] = 0;
+        uint16_t c = RGB565((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
+        s_shell_cust[s_shell_cust_n].c = c ? c : 0x0841;   /* (0 means no shell) */
+        s_shell_cust_n++;
+    }
+    fclose(f);
+    ESP_LOGI(TAG, "Own shell colours: %d (SD:/shells.txt)", s_shell_cust_n);
+}
+static const char *shell_name(int sel)
+{
+    return sel < 0 ? "CUSTOM" : sel == 0 ? (s_shell_img ? "PICTURE" : "AUTO") : sel == 1 ? "OFF" : sel < SHELL_NB ? SHELLS[sel - 2].n : s_shell_cust[sel - SHELL_NB].n;
+}
+static uint16_t shell_col_of(int sel)
+{
+    return sel < 0 ? s_shell_col : sel == 0 ? (s_shell_img ? s_shell_img_avg : s_shell_rom_col) : sel == 1 ? 0 : sel < SHELL_NB ? SHELLS[sel - 2].c : s_shell_cust[sel - SHELL_NB].c;
+}
+static void shell_apply(void)
+{
+    s_bezel_col = shell_col_of(s_shell_sel);
+    s_shell_pic = s_shell_img && s_shell_sel == 0;
+    s_skin_hi_dirty = true;                        /* (a classic screen picture's transparent parts show the shell) */
+}
+static void shell_key(char *k, size_t n, const char *filename)
+{
+    snprintf(k, n, "sh%08lx", (unsigned long)rs_fnv((const uint8_t *)filename, strlen(filename)));
+}
+/* SKINS (2026-12-06): players' own pictures in SD:/skins/<game>/, the folder named like the ROM file (without .bin)
+ * or like the game in the list (e.g. P1, DIGIMON V1, PLUS COLOR). PNG or BMP, any size (scaled):
+ *   shell   the border around the game (shown as 480x480, the middle is under the game; transparent = shell colour)
+ *   screen  classics: the picture behind the LCD dots (128x128 game pixels)
+ *   icons   classics: the 8 icons, one row of 8 (e.g. 128x16) or two rows of 4 (e.g. 64x32); dark pixels = icon
+ * TamaNest ships none: the folder is for art the players made or brought themselves. */
+static bool s_dev_noskin;                         /* developer builds: quick menu SKIN OFF = the plain look */
+static bool skin_dir(const char *filename, char *out, size_t n)
+{
+    if (s_dev_noskin) return false;
+    char base[64];
+    snprintf(base, sizeof base, "%s", filename);
+    char *dot = strrchr(base, '.');
+    if (dot) *dot = 0;
+    const char *cand[2] = { base, s_loading_name };
+    for (int i = 0; i < 2; i++) {
+        if (!cand[i][0]) continue;
+        snprintf(out, n, "/sdcard/skins/%s", cand[i]);
+        struct stat st;
+        if (stat(out, &st) == 0 && S_ISDIR(st.st_mode)) return true;
+    }
+    return false;
+}
+static bool skin_file(const char *dir, const char *name, char *out, size_t n)   /* name.png, else name.bmp */
+{
+    static const char *const EXT[2] = { "png", "bmp" };
+    for (int i = 0; i < 2; i++) {
+        snprintf(out, n, "%s/%s.%s", dir, name, EXT[i]);
+        struct stat st;
+        if (stat(out, &st) == 0 && S_ISREG(st.st_mode)) return true;
+    }
+    return false;
+}
+static void skin_shell_free(void)
+{
+    heap_caps_free(s_shell_img); s_shell_img = NULL; s_shell_pic = false;
+    heap_caps_free(s_shell_raw); heap_caps_free(s_shell_raw_a); s_shell_raw = NULL; s_shell_raw_a = NULL;
+}
+static void skin_shell_prepare(const char *filename)   /* during the loading screen: read the shell picture */
+{
+    skin_shell_free();
+    char dir[96], fn[128], err[64];
+    if (!skin_dir(filename, dir, sizeof dir) || !skin_file(dir, "shell", fn, sizeof fn)) return;
+    const int64_t t0 = esp_timer_get_time();
+    uint16_t *img = heap_caps_malloc(SCR_W * SCR_H * 2, MALLOC_CAP_SPIRAM);
+    uint8_t *a = heap_caps_malloc(SCR_W * SCR_H, MALLOC_CAP_SPIRAM);
+    int sw = 0, sh = 0;
+    if (!img || !a || !img_load(fn, SCR_W, SCR_H, img, a, &sw, &sh, err, sizeof err)) {
+        ESP_LOGW(TAG, "Skin: %s not used (%s; PSRAM free %u KB, largest block %u KB)", fn + 8, img && a ? err : "not enough memory",
+                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024), (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
+        heap_caps_free(img); heap_caps_free(a);
+        return;
+    }
+    s_shell_raw = img; s_shell_raw_a = a;
+    ESP_LOGI(TAG, "Skin: shell picture %s (%dx%d) read in %lld ms", fn + 8, sw, sh, (esp_timer_get_time() - t0) / 1000);
+}
+static void skin_shell_load(const char *filename)    /* in shell_load: finish the picture over the game's shell colour */
+{
+    (void)filename;
+    heap_caps_free(s_shell_img); s_shell_img = NULL; s_shell_pic = false;
+    if (!s_shell_raw) return;
+    uint16_t *img = s_shell_raw; uint8_t *a = s_shell_raw_a;
+    s_shell_raw = NULL; s_shell_raw_a = NULL;
+    const uint16_t under = s_shell_rom_col ? s_shell_rom_col : 0x0841;
+    uint32_t sr = 0, sg = 0, sb = 0;
+    for (int i = 0; i < SCR_W * SCR_H; i++) {      /* transparent parts: the game's own shell colour */
+        if (a[i] < 255) img[i] = blend565(img[i], under, a[i] * 100 / 255);
+        sr += img[i] >> 11; sg += (img[i] >> 5) & 63; sb += img[i] & 31;
+    }
+    heap_caps_free(a);
+    const uint32_t n = SCR_W * SCR_H;
+    s_shell_img_avg = (uint16_t)((sr / n) << 11 | (sg / n) << 5 | (sb / n));
+    if (!s_shell_img_avg) s_shell_img_avg = 0x0841;   /* (0 means no shell) */
+    s_shell_img = img;
+}
+static void box_scale(const uint16_t *src, int sn, uint16_t *dst, int dn)   /* square RGB565 picture sn -> dn, box average */
+{
+    for (int ty = 0; ty < dn; ty++) {
+        int y0 = ty * sn / dn, y1 = (ty + 1) * sn / dn; if (y1 <= y0) y1 = y0 + 1;
+        for (int tx = 0; tx < dn; tx++) {
+            int x0 = tx * sn / dn, x1 = (tx + 1) * sn / dn; if (x1 <= x0) x1 = x0 + 1;
+            uint32_t r = 0, g = 0, b = 0, n = 0;
+            for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) { uint16_t c = src[y * sn + x]; r += c >> 11; g += (c >> 5) & 63; b += c & 31; n++; }
+            dst[ty * dn + tx] = (uint16_t)((r / n) << 11 | (g / n) << 5 | (b / n));
+        }
+    }
+}
+static void skin_hi_build(void)                    /* the classic screen picture at the game's size on the panel */
+{
+    heap_caps_free(s_skin_hi); heap_caps_free(s_skin_hi_gh); s_skin_hi = s_skin_hi_gh = NULL; s_skin_hi_n = 0;
+    s_skin_hi_dirty = false;
+    const int n = s_area;
+    s_skin_hi = heap_caps_malloc((size_t)n * n * 2, MALLOC_CAP_SPIRAM);
+    s_skin_hi_gh = heap_caps_malloc((size_t)n * n * 2, MALLOC_CAP_SPIRAM);
+    if (!s_skin_hi || !s_skin_hi_gh) { heap_caps_free(s_skin_hi); heap_caps_free(s_skin_hi_gh); s_skin_hi = s_skin_hi_gh = NULL; return; }
+    if (!s_skin_scr_a480) box_scale(s_skin_scr480, 480, s_skin_hi, n);
+    else for (int ty = 0; ty < n; ty++) {          /* with transparency: box average weighted by it, over the shell */
+        int y0 = ty * 480 / n, y1 = (ty + 1) * 480 / n; if (y1 <= y0) y1 = y0 + 1;
+        for (int tx = 0; tx < n; tx++) {
+            int x0 = tx * 480 / n, x1 = (tx + 1) * 480 / n; if (x1 <= x0) x1 = x0 + 1;
+            uint32_t r = 0, g = 0, b = 0, sa = 0, cnt = 0;
+            for (int y = y0; y < y1; y++)
+                for (int x = x0; x < x1; x++, cnt++) {
+                    const uint16_t c = s_skin_scr480[y * 480 + x]; const uint32_t a = s_skin_scr_a480[y * 480 + x];
+                    r += (c >> 11) * a; g += ((c >> 5) & 63) * a; b += (c & 31) * a; sa += a;
+                }
+            const uint16_t under = shell_at(s_ax + tx, s_ax + ty);
+            s_skin_hi[ty * n + tx] = sa ? mixa565((uint16_t)((r / sa) << 11 | (g / sa) << 5 | (b / sa)), under, (int)(sa / cnt)) : under;
+        }
+    }
+    for (int i = 0; i < n * n; i++) s_skin_hi_gh[i] = blend565(cls_ink(), s_skin_hi[i], 4);   /* segments that are off: 4% darker */
+    heap_caps_free(s_skin_icm);
+    s_skin_icm = heap_caps_calloc(1, (size_t)n * n, MALLOC_CAP_SPIRAM);
+    if (s_skin_icm) {                              /* each icon's coverage scaled into its cell (16x16 game pixels) */
+        const uint16_t (*art)[16] = cls_icon_art();
+        for (int k = 0; k < 8; k++) {
+            const int gx = (k & 3) * 32 + 8, gy = k < 4 ? 8 : 104;
+            const int x0 = gx * n / 128, x1 = (gx + 16) * n / 128, y0 = gy * n / 128, y1 = (gy + 16) * n / 128;
+            for (int y = y0; y < y1; y++)
+                for (int x = x0; x < x1; x++) {
+                    int sx0 = (x - x0) * 64 / (x1 - x0), sx1 = (x - x0 + 1) * 64 / (x1 - x0);
+                    int sy0 = (y - y0) * 64 / (y1 - y0), sy1 = (y - y0 + 1) * 64 / (y1 - y0);
+                    if (sx1 <= sx0) sx1 = sx0 + 1;
+                    if (sy1 <= sy0) sy1 = sy0 + 1;
+                    uint32_t sum = 0, cnt = 0;
+                    for (int sy = sy0; sy < sy1; sy++)
+                        for (int sx = sx0; sx < sx1; sx++, cnt++)
+                            sum += s_skin_ic64 && !s_dev_icons_off ? s_skin_ic64[k * 4096 + sy * 64 + sx]
+                                               : ((art[k][sy / 4] & (0x8000 >> (sx / 4))) ? 255 : 0);   /* built-in: crisp blocks */
+                    s_skin_icm[y * n + x] = (uint8_t)(sum / cnt);
+                }
+        }
+    }
+    heap_caps_free(s_skin_hl); heap_caps_free(s_skin_ghl);
+    s_skin_hl = heap_caps_malloc((size_t)n * n * 2, MALLOC_CAP_SPIRAM);
+    s_skin_ghl = heap_caps_malloc((size_t)n * n * 2, MALLOC_CAP_SPIRAM);
+    if (s_skin_hl && s_skin_ghl) {                 /* (2026-12-06: most pixels become plain copies when sending) */
+        const bool fx = colour_fx_on() && s_col_lut;
+        for (int i = 0; i < n * n; i++) {
+            uint16_t a = s_skin_hi[i], b = s_skin_hi_gh[i];
+            if (fx) { a = s_col_lut[a]; b = s_col_lut[b]; }
+            s_skin_hl[i] = (uint16_t)((a >> 8) | (a << 8)); s_skin_ghl[i] = (uint16_t)((b >> 8) | (b << 8));
+        }
+    } else { heap_caps_free(s_skin_hl); heap_caps_free(s_skin_ghl); s_skin_hl = s_skin_ghl = NULL; }
+    s_skin_hi_n = n;
+    s_show_all = true;
+}
+static void skin_classic_free(void)
+{
+    heap_caps_free(s_skin_scr480); heap_caps_free(s_skin_scr128); heap_caps_free(s_skin_hi); heap_caps_free(s_skin_hi_gh);
+    heap_caps_free(s_skin_hl); heap_caps_free(s_skin_ghl); s_skin_hl = s_skin_ghl = NULL;
+    heap_caps_free(s_skin_ic64); heap_caps_free(s_skin_icm); heap_caps_free(s_skin_scr_a480); s_skin_scr_a480 = NULL;
+    s_skin_scr480 = s_skin_scr128 = s_skin_hi = s_skin_hi_gh = NULL; s_skin_ic64 = s_skin_icm = NULL; s_skin_hi_n = 0;
+    cls_set_pad_art(NULL, NULL);
+    pad_sprites_invalidate();
+}
+/* A printed background on a real toy sits BEHIND the LCD: seen through its polarisers it is paler, greyer and
+ * tinted towards the LCD's own colour. Same strength for every skin (owner's pick from mock-ups: 65 of 100):
+ * 36% towards grey, then 29% towards the plain LCD colour. */
+static uint16_t skin_behind_lcd(uint16_t c)
+{
+    int r = (c >> 11) << 3, g = ((c >> 5) & 63) << 2, b = (c & 31) << 3;
+    const int y = (r * 30 + g * 59 + b * 11) / 100;
+    r += (y - r) * 36 / 100; g += (y - g) * 36 / 100; b += (y - b) * 36 / 100;
+    r += (196 - r) * 29 / 100; g += (204 - g) * 29 / 100; b += (182 - b) * 29 / 100;
+    return RGB565(r, g, b);
+}
+static void skin_classic_load(const char *filename)  /* classics: screen and icons pictures (during the loading screen) */
+{
+    char dir[96], fn[128], err[64];
+    skin_classic_free();
+    if (!skin_dir(filename, dir, sizeof dir)) return;
+    const int64_t t0 = esp_timer_get_time();
+    int iw = 0, ih = 0;
+    if (skin_file(dir, "icons", fn, sizeof fn) && img_size(fn, &iw, &ih) && ih > 0) {
+        /* read with 64x64 pixels per icon: coverage for the full-resolution icons, and 16x16 masks (screenshots) */
+        const bool row = iw >= 4 * ih;            /* one row of 8, else two rows of 4 */
+        const int W = row ? 512 : 256, H = row ? 64 : 128;
+        uint16_t *ip = heap_caps_malloc(W * H * 2, MALLOC_CAP_SPIRAM); uint8_t *ia = heap_caps_malloc(W * H, MALLOC_CAP_SPIRAM);
+        s_skin_ic64 = heap_caps_malloc(8 * 64 * 64, MALLOC_CAP_SPIRAM);
+        if (ip && ia && s_skin_ic64 && img_load(fn, W, H, ip, ia, NULL, NULL, err, sizeof err)) {
+            uint16_t icons[8][16];
+            memset(icons, 0, sizeof icons);
+            for (int k = 0; k < 8; k++) {
+                const int ox = row ? k * 64 : (k & 3) * 64, oy = row ? 0 : (k >> 2) * 64;
+                for (int y = 0; y < 64; y++)
+                    for (int x = 0; x < 64; x++) {
+                        uint16_t c = ip[(oy + y) * W + ox + x];
+                        int luma = ((c >> 11) * 8 * 30 + ((c >> 5) & 63) * 4 * 59 + (c & 31) * 8 * 11) / 100;
+                        int dark = (224 - luma) * 255 / 160;   /* dark pixels are the icon, light ones are not */
+                        dark = dark < 0 ? 0 : dark > 255 ? 255 : dark;
+                        s_skin_ic64[k * 4096 + y * 64 + x] = (uint8_t)(ia[(oy + y) * W + ox + x] * dark / 255);
+                    }
+                for (int y = 0; y < 16; y++)
+                    for (int x = 0; x < 16; x++) {
+                        uint32_t sum = 0;
+                        for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) sum += s_skin_ic64[k * 4096 + (y * 4 + j) * 64 + x * 4 + i];
+                        if (sum >= 128 * 16) icons[k][y] |= (uint16_t)(0x8000 >> x);
+                    }
+            }
+            cls_set_skin(NULL, NULL, (const uint16_t (*)[16])icons);
+            ESP_LOGI(TAG, "Skin: icons picture %s (%dx%d, %s)", fn + 8, iw, ih, row ? "one row of 8" : "two rows of 4");
+        } else {
+            ESP_LOGW(TAG, "Skin: %s not used (%s)", fn + 8, ip && ia && s_skin_ic64 ? err : "not enough memory");
+            heap_caps_free(s_skin_ic64); s_skin_ic64 = NULL;
+        }
+        heap_caps_free(ip); heap_caps_free(ia);
+    } else if (skin_file(dir, "icons", fn, sizeof fn)) ESP_LOGW(TAG, "Skin: %s not used (not a PNG or BMP)", fn + 8);
+    if (cls_pad_count() && skin_file(dir, "buttons", fn, sizeof fn)) {   /* Yasashii: the six buttons, unlit and lit */
+        uint16_t *bp = heap_caps_malloc(192 * 256 * 2, MALLOC_CAP_SPIRAM); uint8_t *ba = heap_caps_malloc(192 * 256, MALLOC_CAP_SPIRAM);
+        int bw = 0, bh = 0;
+        if (bp && ba && img_load(fn, 192, 256, bp, ba, &bw, &bh, err, sizeof err)) {
+            cls_set_pad_art(bp, ba);
+            pad_sprites_invalidate();
+            ESP_LOGI(TAG, "Skin: buttons picture %s (%dx%d)", fn + 8, bw, bh);
+        } else ESP_LOGW(TAG, "Skin: %s not used (%s)", fn + 8, bp && ba ? err : "not enough memory");
+        heap_caps_free(bp); heap_caps_free(ba);
+    }
+    const uint16_t paper = cls_paper();            /* the plain LCD colour (transparent parts, or no screen picture) */
+    uint16_t *bg = heap_caps_malloc(480 * 480 * 2, MALLOC_CAP_SPIRAM), *b128 = heap_caps_malloc(128 * 128 * 2, MALLOC_CAP_SPIRAM);
+    bool have_screen = false;
+    if (bg && b128 && skin_file(dir, "screen", fn, sizeof fn)) {   /* kept at 480x480: shown at the panel's resolution behind the dots */
+        uint8_t *ba = heap_caps_malloc(480 * 480, MALLOC_CAP_SPIRAM);
+        int sw = 0, sh = 0;
+        if (ba && img_load(fn, 480, 480, bg, ba, &sw, &sh, err, sizeof err)) {
+            /* (2026-12-06) transparent parts are not behind the LCD: they show the shell, unmuted (skin_hi_build) */
+            bool clear = false;
+            for (int i = 0; i < 480 * 480; i++) { bg[i] = skin_behind_lcd(bg[i]); if (ba[i] < 255) clear = true; }
+            if (clear) { s_skin_scr_a480 = ba; ba = NULL; }
+            have_screen = true;
+            ESP_LOGI(TAG, "Skin: screen picture %s (%dx%d)", fn + 8, sw, sh);
+        } else ESP_LOGW(TAG, "Skin: %s not used (%s)", fn + 8, ba ? err : "not enough memory");
+        heap_caps_free(ba);
+    }
+    if (bg && b128 && (have_screen || s_skin_ic64)) {   /* icons only: the plain LCD colour behind them */
+        if (!have_screen) for (int i = 0; i < 480 * 480; i++) bg[i] = paper;
+        if (s_skin_scr_a480) {                     /* 128x128 copy (screenshots): transparent parts over the paper colour */
+            uint16_t *tmp = heap_caps_malloc(480 * 480 * 2, MALLOC_CAP_SPIRAM);
+            if (tmp) {
+                for (int i = 0; i < 480 * 480; i++) tmp[i] = mixa565(bg[i], paper, s_skin_scr_a480[i]);
+                box_scale(tmp, 480, b128, 128);
+                heap_caps_free(tmp);
+            } else box_scale(bg, 480, b128, 128);
+        } else box_scale(bg, 480, b128, 128);
+        s_skin_scr480 = bg; s_skin_scr128 = b128; bg = b128 = NULL;
+        skin_hi_build();
+    }
+    heap_caps_free(bg); heap_caps_free(b128);
+    if (!s_skin_scr480) { heap_caps_free(s_skin_scr_a480); s_skin_scr_a480 = NULL; }
+    cls_set_keyed(s_skin_hi != NULL);
+    ESP_LOGI(TAG, "Skin: classic pictures ready in %lld ms", (esp_timer_get_time() - t0) / 1000);
+}
+static char s_audio_file[64];                     /* (the game whose AUDIO setting is in use) */
+static void audio_key(char *k, size_t n, const char *filename)
+{
+    snprintf(k, n, "au%08lx", (unsigned long)rs_fnv((const uint8_t *)filename, strlen(filename)));
+}
+static void audio_mode_load(const char *filename)
+{
+    snprintf(s_audio_file, sizeof s_audio_file, "%s", filename);
+    char k[16]; audio_key(k, sizeof k, filename);
+    nvs_handle_t nvs; int32_t v = CL_AUDIO_ORIGINAL;
+    if (nvs_open("settings", NVS_READONLY, &nvs) == ESP_OK) { nvs_get_i32(nvs, k, &v); nvs_close(nvs); }
+    s_audio_mode = v > 0 && v < CL_AUDIO_COUNT ? (uint8_t)v : CL_AUDIO_ORIGINAL;
+}
+static void shell_load(const char *filename)
+{
+    audio_mode_load(filename);                    /* (every game start loads the shell: the AUDIO setting comes with it) */
+    shells_read();
+    skin_shell_load(filename);
+    s_shell_sel = s_shell_on ? 0 : 1;
+    char k[16]; shell_key(k, sizeof k, filename);
+    nvs_handle_t nvs; int32_t v;
+    if (nvs_open("settings", NVS_READONLY, &nvs) == ESP_OK) {
+        if (nvs_get_i32(nvs, k, &v) == ESP_OK) {
+            if (v >= 0 && v < SHELL_NB) s_shell_sel = (int)v;
+            else if (v & 0x10000) {                /* an own colour: find it in the list again (built-in first, then the file) */
+                s_shell_col = (uint16_t)v; s_shell_sel = -1;
+                for (int i = 2; i < SHELL_NB; i++) if (SHELLS[i - 2].c == s_shell_col) { s_shell_sel = i; break; }
+                for (int i = 0; s_shell_sel < 0 && i < s_shell_cust_n; i++) if (s_shell_cust[i].c == s_shell_col) { s_shell_sel = SHELL_NB + i; break; }
+            }
+        }
+        nvs_close(nvs);
+    }
+    shell_apply();
+}
+static void shell_save(void)
+{
+    if (!s_game_file[0]) return;
+    char k[16]; shell_key(k, sizeof k, s_game_file);
+    save_flag(k, s_shell_sel >= 0 && s_shell_sel < SHELL_NB ? s_shell_sel : (int)(0x10000 | shell_col_of(s_shell_sel)));
+}
+static void shell_redraw_border(void)              /* shell changed while the game is shown: border again */
+{
+    if (s_size_q > 12) return;
+    if (!s_bezel_col) {                            /* OFF: black where the shell was */
+        const int g0 = s_ax, ge = s_ax + s_area;
+        panel_fill_black(0, 0, SCR_W, g0); panel_fill_black(0, ge, SCR_W, SCR_H);
+        panel_fill_black(0, g0, g0, ge);   panel_fill_black(ge, g0, SCR_W, ge);
+    }
+    bezel_draw();
+}
+/* a live picker's box under the game (like the saturation slider): one line (label + count), or two with l2 */
+static void live_box_draw(const char *l1, const char *r1, const char *l2)
+{
+    enum { SW = 120, SH = 14, PX = 60, PY = 436 };
+    vlcd_rect(0, 0, SW, SH, 0);
+    vlcd_rect(1, 0, SW - 2, 1, 2); vlcd_rect(1, SH - 1, SW - 2, 1, 2);
+    vlcd_rect(0, 1, 1, SH - 2, 2); vlcd_rect(SW - 1, 1, 1, SH - 2, 2);
+    const int y1 = l2 ? 2 : 4;
+    vlcd_text_small(5, y1, l1, 2, false);
+    if (r1 && r1[0] && 5 + vlcd_text_small(0, 0, l1, 0, true) + 6 + vlcd_text_small(0, 0, r1, 0, true) <= SW - 5)   /* (count only if it fits) */
+        vlcd_text_small(SW - 5 - vlcd_text_small(0, 0, r1, 0, true), y1, r1, 1, false);
+    if (l2) vlcd_text_small(5, 8, l2, 1, false);
+    uint16_t pal[4], grid[4];
+    const bool fx = colour_fx_on() && s_col_lut && s_grid_lut;
+    for (int i = 0; i < 4; i++) {
+        pal[i] = fx ? s_col_lut[PAL[i]] : PAL[i];
+        grid[i] = fx && s_lcd_look ? s_grid_lut[PAL[i]] : fx ? s_col_lut[PAL_GRID[i]] : PAL_GRID[i];
+        pal[i] = (uint16_t)((pal[i] >> 8) | (pal[i] << 8)); grid[i] = (uint16_t)((grid[i] >> 8) | (grid[i] << 8));
+    }
+    for (int Y = 0; Y < SH * 3; Y += 14) {
+        uint16_t *o = s_strip;
+        for (int yy = Y; yy < Y + 14; yy++) {
+            const uint8_t *src = s_vlcd + (yy / 3) * VL;
+            for (int X = 0; X < SW * 3; X++) {
+                uint8_t c = src[X / 3] & 3;
+                *o++ = (X % 3 == 2 || yy % 3 == 2) ? grid[c] : pal[c];
+            }
+        }
+        esp_lv_adapter_dummy_draw_blit(s_disp, PX, PY + Y, PX + SW * 3, PY + Y + 14, s_strip, true);
+    }
+}
+static void shell_box_draw(int sel)
+{
+    char t[32], c[12];
+    snprintf(t, sizeof t, "SHELL: %s", shell_name(sel));
+    if (sel >= 0) snprintf(c, sizeof c, "%d/%d", sel + 1, SHELL_N); else c[0] = 0;
+    live_box_draw(t, c, NULL);
+}
+static int run_list(const char *title, const char *const *items, int n, int sel);
+/* Live pickers (shell colour, saturation) show the running game. Keys go to the picker, not the game, so a game can
+ * time out and switch its screen off meanwhile (P's after ~30 s) - before (1.3.0) the panel then went to sleep under
+ * the picker and TamaNest looked frozen (bug report 2026-12-07). The shell picker keeps the last picture on screen
+ * (s_live_hold) and closes after SHELL_PICK_IDLE_S without a key; the saturation slider closes at once (it recolours
+ * the picture, which a game with its screen off no longer sends). */
+#define SHELL_PICK_IDLE_S 300
+static bool game_scr_on(void)
+{
+    return s_emu ? (s_emu->lcd.disp_on && s_emu->lcd.sleep_out) : s_cls ? s_cls_scr_on : (s_t18 && s_t18_scr_on);
+}
+static bool live_ok(void) { return s_size_q <= 12 && game_scr_on(); }   /* a live picker can show the game + its box */
+static void live_pick_end(void)
+{
+    s_present_on = false;
+    while (s_presenting) vTaskDelay(pdMS_TO_TICKS(2));
+    if (s_lcd_off_shown) { low_power(false); s_lcd_off_shown = false; panel_wake_now(); bsp_display_brightness_set(s_brightness); }
+}
+static void shell_pick(void)
+{
+    shells_read();
+    const int start = s_shell_sel;
+    const uint16_t start_col = s_bezel_col;
+    if (s_size_q > 12 || !game_scr_on()) {                /* shell not visible now: a plain list */
+        static char rows[SHELL_NB + SHELL_CUST_MAX][24];
+        const char *it[SHELL_NB + SHELL_CUST_MAX];
+        for (int i = 0; i < SHELL_N; i++) { snprintf(rows[i], sizeof rows[i], "%s%s", i == s_shell_sel ? "*" : " ", shell_name(i)); it[i] = rows[i]; }
+        int r = run_list(IC_SHELL " SHELL", it, SHELL_N, s_shell_sel < 0 ? 0 : s_shell_sel);
+        if (r >= 0) { s_shell_sel = r; shell_apply(); }
+    } else {                                       /* live: the game stays visible, the shell changes at once */
+        bool redraw = true, first = true;
+        int64_t last_key = esp_timer_get_time();
+        s_live_hold = true;
+        while (1) {
+            if (redraw) {
+                redraw = false;
+                s_present_on = false;
+                while (s_presenting) vTaskDelay(pdMS_TO_TICKS(2));
+                if (first) { panel_fill_black(0, 0, SCR_W, SCR_H); first = false; }
+                shell_redraw_border();
+                shell_box_draw(s_shell_sel);
+                s_clock_redraw = true; s_bars_redraw = true; s_bat_redraw = true; s_show_all = true;
+                s_present_on = true;
+                xSemaphoreGive(s_present_req);
+            }
+            uint8_t down = keys_poll();
+            if (down) last_key = esp_timer_get_time();
+            else if (esp_timer_get_time() - last_key > SHELL_PICK_IDLE_S * 1000000LL) { ESP_LOGI(TAG, "Shell picker closed: no key for %d s", SHELL_PICK_IDLE_S); break; }
+            if (down & 4) break;
+            if (down & 1) { s_shell_sel = s_shell_sel <= 0 ? SHELL_N - 1 : s_shell_sel - 1; shell_apply(); redraw = true; }
+            else if (down & 2) { s_shell_sel = (s_shell_sel + 1) % SHELL_N; shell_apply(); redraw = true; }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        s_live_hold = false;
+        live_pick_end();
+    }
+    if (s_shell_sel != start || s_bezel_col != start_col) shell_save();
+}
+/* PALETTE for the classic toys (2026-12-08, from Rurounik's ClassicPalette23: his 10 presets, 12 more, 64 custom
+ * colours). The LCD's paper, light, mid and dark tones; the 1-bit toys use paper and dark, Tama-Go / Friends all four.
+ * Per game in NVS settings: "pl<fnv of file name>" = the preset's NAME (so the list can change), "pc<fnv>" = the 4
+ * custom colours (kept while a preset is used). ORIGINAL = TamaNest's LCD colours (nothing stored). Display only:
+ * the game, its saves and timing are untouched. */
+typedef struct { const char *name; uint16_t c[4]; } ClsPal;
+static const ClsPal CLS_PALS[] = {
+    { "LCD GREEN", { 0xd734, 0xa5ec, 0x4bc7, 0x21c5 } }, { "LCD GREY", { 0xe73b, 0xb5d6, 0x6bae, 0x2166 } },
+    { "BLUE",      { 0xd79f, 0x965d, 0x43d7, 0x214b } }, { "BERRY",    { 0xff1d, 0xe518, 0xa271, 0x4909 } },
+    { "AMBER",     { 0xff77, 0xee0e, 0xbba6, 0x5183 } }, { "MINT",     { 0xd7dc, 0x8656, 0x3c2f, 0x1229 } },
+    { "LAVENDER",  { 0xef1f, 0xbd9d, 0x8335, 0x396d } }, { "SEPIA",    { 0xf719, 0xc550, 0x8348, 0x4184 } },
+    { "OCEAN",     { 0xd7be, 0x8639, 0x3bb3, 0x19aa } }, { "SUNSET",   { 0xff58, 0xf570, 0xc2ac, 0x5149 } },
+    { "RUBY",      { 0xff7d, 0xfcf3, 0xe1a6, 0x6842 } }, { "TANGERINE",{ 0xff9b, 0xfe10, 0xf3c4, 0x7181 } },
+    { "LEMON",     { 0xfffb, 0xff4e, 0xd560, 0x6281 } }, { "LIME",     { 0xf7fc, 0xd7b1, 0x85c4, 0x3ac1 } },
+    { "EMERALD",   { 0xe7fd, 0x9735, 0x24ca, 0x1265 } }, { "CYAN",     { 0xe7ff, 0x875d, 0x1cd4, 0x0a6b } },
+    { "ROYAL BLUE",{ 0xef9f, 0x9dbf, 0x3b1c, 0x196f } }, { "INDIGO",   { 0xef7f, 0xad1e, 0x5a58, 0x28ee } },
+    { "VIOLET",    { 0xf77f, 0xc51d, 0x8a39, 0x490d } }, { "MAGENTA",  { 0xff7e, 0xf51a, 0xca13, 0x68ca } },
+    { "CHERRY",    { 0xff7e, 0xfd16, 0xda0d, 0x70a6 } }, { "RAINBOW",  { 0xffdc, 0xfe29, 0x2d33, 0x5190 } },
+};
+#define CPAL_PRESETS ((int)(sizeof CLS_PALS / sizeof CLS_PALS[0]))
+#define CPAL_N (CPAL_PRESETS + 2)                 /* ORIGINAL, the presets, CUSTOM */
+#define CPAL_CUSTOM (CPAL_N - 1)
+static const uint16_t CPAL_SWATCH[64] = {
+    0xffff, 0xef7d, 0xce99, 0xad55, 0x73ae, 0x4228, 0x2104, 0x0000, 0xff99, 0xe673, 0xdd6c, 0xb3c8, 0x9286, 0xe513, 0xcb0c, 0x89a8,
+    0xe796, 0xae4e, 0x754c, 0x43ea, 0x2288, 0xa718, 0x65d4, 0x23f1, 0xd75f, 0x9ddc, 0x5c39, 0x3272, 0xd65e, 0xb4bb, 0x82d4, 0x49ac,
+    0xf800, 0xfa00, 0xfc00, 0xfde0, 0xffe0, 0xbfe0, 0x87e0, 0x07e0, 0x07f0, 0x07ff, 0x041f, 0x001f, 0x401f, 0x801f, 0xb81f, 0xf81f,
+    0xf810, 0xfa10, 0xfc10, 0xfd08, 0xfef0, 0xdff0, 0x87f0, 0x87f7, 0x87ff, 0x85ff, 0x841f, 0xbc1f, 0xfc1f, 0x8000, 0x0300, 0x0010 };
+static int s_cpal_sel;                            /* 0 ORIGINAL, 1..CPAL_PRESETS, CPAL_CUSTOM */
+static uint16_t s_cpal_custom[4];
+static bool s_cpal_custom_set;
+static char s_cpal_file[64];
+static const char *cpal_name(int i) { return i <= 0 ? "ORIGINAL" : i == CPAL_CUSTOM ? "CUSTOM" : CLS_PALS[i - 1].name; }
+static bool cpal_four(void) { return s_cls_info && s_cls_info->kind == CLS_T7; }   /* Tama-Go / Friends: four tones */
+static void cpal_apply(void)
+{
+    cls_set_palette(s_cpal_sel <= 0 ? NULL : s_cpal_sel == CPAL_CUSTOM ? s_cpal_custom : CLS_PALS[s_cpal_sel - 1].c);
+    s_skin_hi_dirty = true;                       /* (a skin's "off" segments are darkened towards the ink) */
+}
+static void cpal_key(char *k, size_t n, const char *pre)
+{
+    snprintf(k, n, "%s%08lx", pre, (unsigned long)rs_fnv((const uint8_t *)s_cpal_file, strlen(s_cpal_file)));
+}
+static void cpal_load(const char *filename)       /* game start (before the skin pictures are read) */
+{
+    snprintf(s_cpal_file, sizeof s_cpal_file, "%s", filename);
+    s_cpal_sel = 0; s_cpal_custom_set = false;
+    static const uint16_t GREY4[4] = { 0xbdd5, 0x9cae, 0x6b6a, 0x18c3 };   /* (a first CUSTOM starts from Rurounik's grey) */
+    memcpy(s_cpal_custom, GREY4, sizeof GREY4);
+    nvs_handle_t nvs;
+    if (nvs_open("settings", NVS_READONLY, &nvs) == ESP_OK) {
+        char k[16], name[16]; size_t n = sizeof name;
+        cpal_key(k, sizeof k, "pc");
+        size_t bn = sizeof s_cpal_custom;
+        if (nvs_get_blob(nvs, k, s_cpal_custom, &bn) == ESP_OK && bn == sizeof s_cpal_custom) s_cpal_custom_set = true;
+        else memcpy(s_cpal_custom, GREY4, sizeof GREY4);
+        cpal_key(k, sizeof k, "pl");
+        if (nvs_get_str(nvs, k, name, &n) == ESP_OK)
+            for (int i = 1; i < CPAL_N; i++) if (!strcmp(name, cpal_name(i))) { s_cpal_sel = i; break; }
+        if (s_cpal_sel == CPAL_CUSTOM && !s_cpal_custom_set) s_cpal_sel = 0;
+        nvs_close(nvs);
+    }
+    cpal_apply();
+}
+static void cpal_save(void)
+{
+    nvs_handle_t nvs;
+    if (nvs_open("settings", NVS_READWRITE, &nvs) != ESP_OK) return;
+    char k[16];
+    cpal_key(k, sizeof k, "pl");
+    if (s_cpal_sel <= 0) nvs_erase_key(nvs, k); else nvs_set_str(nvs, k, cpal_name(s_cpal_sel));
+    if (s_cpal_custom_set) { cpal_key(k, sizeof k, "pc"); nvs_set_blob(nvs, k, s_cpal_custom, sizeof s_cpal_custom); }
+    nvs_commit(nvs); nvs_close(nvs);
+    ESP_LOGI(TAG, "PALETTE for %s: %s", s_cpal_file, cpal_name(s_cpal_sel));
+}
+/* one swatch grid: 8 x 8 cells; A next (hold repeats), B choose, C back. Returns the chosen colour index or -1. */
+static int cpal_swatch_pick(const char *what, uint16_t cur)
+{
+    for (int i = 0; i < 64; i++) XPAL[XSW0 + i - 4] = CPAL_SWATCH[i];
+    int k = 0, best = 1 << 30;
+    for (int i = 0; i < 64; i++) {                /* start on the nearest swatch to the colour in use */
+        const uint16_t v = CPAL_SWATCH[i];
+        const int r = (cur >> 11) - (v >> 11), g = ((cur >> 5) & 63) - ((v >> 5) & 63), b = (cur & 31) - (v & 31);
+        const int d = 4 * r * r + g * g + 4 * b * b;
+        if (d < best) { best = d; k = i; }
+    }
+    int64_t held_t = 0, last_rep = 0;
+    bool redraw = true;
+    while (1) {
+        if (redraw) {
+            redraw = false;
+            vlcd_clear(0);
+            char t[32]; snprintf(t, sizeof t, IC_PALETTE " %s", what);
+            vlcd_title(t);
+            for (int i = 0; i < 64; i++) {
+                const int x = 12 + (i % 8) * 17, y = LIST_Y + 2 + (i / 8) * 12;
+                if (i == k) vlcd_rect(x - 2, y - 2, 18, 14, 2);
+                vlcd_rect(x, y, 14, 10, 0); vlcd_rect(x + 1, y + 1, 12, 8, (uint8_t)(XSW0 + i));
+            }
+            vlcd_text_small_center(138, "A:NEXT  B:CHOOSE  C:BACK", 1);
+            vlcd_present();
+        }
+        uint8_t down = keys_poll();
+        const int64_t now = esp_timer_get_time();
+        if (down & 4) return -1;
+        if (down & 2) return k;
+        if (down & 1) { k = (k + 1) % 64; held_t = now; last_rep = now; redraw = true; }
+        else if (held_t && (s_keys & 1) && now - held_t > 400000 && now - last_rep > 90000) { k = (k + 1) % 64; last_rep = now; redraw = true; }
+        else if (!(s_keys & 1)) held_t = 0;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+static void cpal_custom_edit(void)                /* the custom tones: a list with a colour sample on each row */
+{
+    static const char *const TONE4[4] = { "PAPER", "LIGHT", "MID", "DARK" };
+    const bool four = cpal_four();
+    const int nt = four ? 4 : 2;
+    int sel = 0;
+    while (1) {
+        char rows[5][24]; const char *it[5];
+        for (int i = 0; i < nt; i++) { snprintf(rows[i], sizeof rows[i], "%s", four ? TONE4[i] : i ? "DARK (INK)" : "PAPER"); it[i] = rows[i]; }
+        snprintf(rows[nt], sizeof rows[nt], "DONE"); it[nt] = rows[nt];
+        for (int i = 0; i < 4; i++) XPAL[XCP0 + i - 4] = s_cpal_custom[i];
+        /* run_list draws the rows; the samples are drawn by the hook below on top of each row */
+        s_list_swatch = four ? 4 : 2; s_list_swatch_two = !four;
+        int r = run_list(IC_PALETTE " CUSTOM", it, nt + 1, sel);
+        s_list_swatch = 0;
+        if (r < 0 || r == nt) return;
+        sel = r;
+        const int ti = four ? r : r ? 3 : 0;
+        int c = cpal_swatch_pick(four ? TONE4[r] : r ? "DARK (INK)" : "PAPER", s_cpal_custom[ti]);
+        if (c >= 0) { s_cpal_custom[ti] = CPAL_SWATCH[c]; s_cpal_custom_set = true; }
+    }
+}
+static bool live_ok(void);                        /* (shell_pick's rule: PERFECT size and the game's screen on) */
+static void palette_pick(void)                     /* like SHELL (owner 2026-12-08): live A previous / B next, C done */
+{
+    const int start = s_cpal_sel;
+    if (!live_ok()) {                             /* the game is not visible now: a plain list */
+        static char rows[CPAL_N][24];
+        const char *it[CPAL_N];
+        for (int i = 0; i < CPAL_N; i++) { snprintf(rows[i], sizeof rows[i], "%s%s", i == s_cpal_sel ? "*" : " ", cpal_name(i)); it[i] = rows[i]; }
+        int r = run_list(IC_PALETTE " PALETTE", it, CPAL_N, s_cpal_sel);
+        if (r >= 0) { s_cpal_sel = r; cpal_apply(); }
+    } else {                                      /* live: the game keeps running, its LCD changes colour at once */
+        bool redraw = true, first = true;
+        int64_t last_key = esp_timer_get_time();
+        s_live_hold = true;
+        while (1) {
+            if (redraw) {
+                redraw = false;
+                s_present_on = false;
+                while (s_presenting) vTaskDelay(pdMS_TO_TICKS(2));
+                if (first) { panel_fill_black(0, 0, SCR_W, SCR_H); first = false; }
+                shell_redraw_border();
+                char t[32], c[12];
+                snprintf(t, sizeof t, "PALETTE: %s", cpal_name(s_cpal_sel));
+                snprintf(c, sizeof c, "%d/%d", s_cpal_sel + 1, CPAL_N);
+                live_box_draw(t, c, NULL);
+                s_clock_redraw = true; s_bars_redraw = true; s_bat_redraw = true; s_show_all = true;
+                s_present_on = true;
+                xSemaphoreGive(s_present_req);
+            }
+            uint8_t down = keys_poll();
+            if (down) last_key = esp_timer_get_time();
+            else if (esp_timer_get_time() - last_key > SHELL_PICK_IDLE_S * 1000000LL) break;
+            if (down & 4) break;
+            if (down & 1) { s_cpal_sel = s_cpal_sel <= 0 ? CPAL_N - 1 : s_cpal_sel - 1; cpal_apply(); redraw = true; }
+            else if (down & 2) { s_cpal_sel = (s_cpal_sel + 1) % CPAL_N; cpal_apply(); redraw = true; }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        s_live_hold = false;
+        live_pick_end();
+    }
+    if (s_cpal_sel == CPAL_CUSTOM) s_cpal_custom_set = true;   /* (CUSTOM never edited: its starting grey is kept) */
+    if (s_cpal_sel != start) cpal_save();
+}
+/* quick menu > CUSTOM COLOURS (shown while the palette is CUSTOM): the tones on menu screens */
+static void palette_custom(void)
+{
+    uint16_t before[4]; memcpy(before, s_cpal_custom, sizeof before);
+    cpal_custom_edit(); cpal_apply();
+    if (memcmp(before, s_cpal_custom, sizeof before)) { s_cpal_custom_set = true; cpal_save(); }
+}
+static void battery_toggle(void)
+{
+    if (s_shell_pic) { s_bat_sk = !s_bat_sk; save_flag("bat_sk", s_bat_sk); }
+    else { s_battery_on = !s_battery_on; save_flag("batshow", s_battery_on); }
+    s_bat_redraw = true;
+}
 static void bars_toggle(void) { s_bars_on = !s_bars_on; s_bars_redraw = true; save_flag("bars", s_bars_on); }
+/* ROM FOLDERS (2026-12-06, owner): known ROMs lying loose in roms/ can be moved into one folder per toy (the same
+ * names as the DLC folders). Asked once; AUTO keeps sorting new ROMs, OFF never moves anything. A move only renames
+ * the directory entry (no data copied); a file already in the target folder is never overwritten; unknown files stay. */
+static const char *rom_folder_of(const char *file)
+{
+    switch (rom_base(file)) {
+    case M_PLUS: return "COLOR";
+    case M_ID:   return "ID";
+    case M_IDL:  return "IDL";
+    case M_PS:   return "PS";
+    case M_4U:   return "4U";
+    case M_4UP:  return "4UPLUS";
+    case M_ON: case M_MEETS: case M_SOME: return "ON";
+    default:     return NULL;
+    }
+}
+static int rom_loose_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < s_rom_count; i++) if (!s_rom_dir[i][0] && rom_folder_of(s_rom_file[i])) n++;
+    return n;
+}
+static int rom_sort_loose(void)                    /* returns the number of files moved (the list is read again) */
+{
+    int moved = 0;
+    for (int i = 0; i < s_rom_count; i++) {
+        const char *fd = rom_folder_of(s_rom_file[i]);
+        if (s_rom_dir[i][0] || !fd) continue;
+        char from[160], to[160], dir[64];
+        snprintf(dir, sizeof dir, "/sdcard/roms/%s", fd);
+        snprintf(from, sizeof from, "/sdcard/roms/%s", s_rom_file[i]);
+        snprintf(to, sizeof to, "%s/%s", dir, s_rom_file[i]);
+        mkdir(dir, 0777);
+        struct stat st;
+        if (stat(to, &st) == 0) { ESP_LOGW(TAG, "ROM folders: %s already exists - %s left where it is", to, s_rom_file[i]); continue; }
+        if (rename(from, to) == 0) { moved++; ESP_LOGI(TAG, "ROM folders: %s -> roms/%s/", s_rom_file[i], fd); }
+        else ESP_LOGW(TAG, "ROM folders: could not move %s", s_rom_file[i]);
+    }
+    if (moved) scan_roms();
+    return moved;
+}
+static bool rom_sort_ask(int n)
+{
+    vlcd_clear(0);
+    vlcd_title(IC_FOLDER " ROM FOLDERS");
+    char l0[32]; snprintf(l0, sizeof l0, "SORT %d ROM%s INTO", n, n == 1 ? "" : "S");
+    const char *const L[] = { l0, "ONE FOLDER PER TOY?", "(ROMS/IDL, ROMS/PS ...)", "",
+                              "NEW ROMS WILL BE SORTED", "TOO. SAVES ARE NOT", "AFFECTED. CHANGE IT IN", "SETTINGS > ROM FOLDERS." };
+    const int nl = sizeof L / sizeof L[0];
+    vlcd_rect(6, 42, VL - 12, 8 + nl * 9, 1);
+    for (int i = 0; i < nl; i++) vlcd_text_small_center(46 + i * 9, L[i], 2);
+    vlcd_text_center(134, "B:YES  C:NO", 1);
+    vlcd_clock(); vlcd_battery(); vlcd_present();
+    while (keys_poll()) vTaskDelay(pdMS_TO_TICKS(10));
+    int k;
+    while (!((k = keys_poll()) & 6)) vTaskDelay(pdMS_TO_TICKS(10));
+    while (keys_poll()) vTaskDelay(pdMS_TO_TICKS(10));
+    return (k & 2) != 0;
+}
+static void rom_sort_check(void)                   /* when the ROM list opens */
+{
+    if (s_rom_sort == 2) return;
+    int n = rom_loose_count();
+    if (!n) return;
+    if (s_rom_sort == 0) { s_rom_sort = rom_sort_ask(n) ? 1 : 2; save_flag("romsort", s_rom_sort); }
+    if (s_rom_sort == 1) { int m = rom_sort_loose(); ESP_LOGI(TAG, "ROM folders: %d of %d loose ROM(s) sorted", m, n); }
+}
+static void rom_sort_toggle(void)                  /* SETTINGS > ROM FOLDERS: AUTO <-> OFF; AUTO sorts at once */
+{
+    s_rom_sort = s_rom_sort == 1 ? 2 : 1;
+    save_flag("romsort", s_rom_sort);
+    if (s_rom_sort == 1 && s_sd_ok) { scan_roms(); rom_sort_loose(); }
+}
 static void rom_order_step(void) { s_rom_order = (s_rom_order + 1) % 3; save_flag("romorder", s_rom_order); }
+
+/* CLASSIC TMGC list (2026-12-06): every exact classic dump anywhere in roms/ (roms/ and its folders), found by
+ * size and CRC-32. With ROM FOLDERS on AUTO, loose ones are moved into roms/CLASSIC/. */
+typedef struct { char file[64], dir[24]; const ClsInfo *ci; int order; } ClsRom;
+static int cls_scan(ClsRom *out, int max)
+{
+    static EXT_RAM_BSS_ATTR char subs[17][24];
+    int nsub = 1, n = 0; subs[0][0] = 0;
+    static EXT_RAM_BSS_ATTR uint8_t buf[16384];   /* (PSRAM: in internal RAM it cost Bluetooth its room, 1.3.0) */
+    for (int d = 0; d < nsub && n < max; d++) {
+        char dp[64];
+        if (subs[d][0]) snprintf(dp, sizeof dp, "/sdcard/roms/%s", subs[d]); else snprintf(dp, sizeof dp, "/sdcard/roms");
+        DIR *dir = opendir(dp);
+        if (!dir) continue;
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL && n < max) {
+            if (ent->d_name[0] == '.' || ent->d_name[0] == '_') continue;
+            size_t len = strlen(ent->d_name);
+            if (ent->d_type == DT_DIR) { if (!d && nsub < 17 && len < sizeof subs[0]) snprintf(subs[nsub++], sizeof subs[0], "%s", ent->d_name); continue; }
+            if (len < 5 || len >= sizeof out[0].file || strcasecmp(ent->d_name + len - 4, ".bin") != 0) continue;
+            char p[160]; struct stat st;
+            snprintf(p, sizeof p, "%s/%s", dp, ent->d_name);
+            if (stat(p, &st) != 0 || !cls_known_size((uint32_t)st.st_size)) continue;
+            FILE *f = fopen(p, "rb");
+            if (!f) continue;
+            size_t got = 0, k; uint32_t crc = 0;        /* (2026-12-07: GPL191X dumps are 256 KB - CRC in 16 KB pieces) */
+            while ((k = fread(buf, 1, sizeof buf, f)) > 0) { crc = cls_crc32_add(crc, buf, (uint32_t)k); got += k; }
+            fclose(f);
+            const ClsInfo *ci = got == (size_t)st.st_size ? cls_identify(crc, (uint32_t)got) : NULL;
+            if (!ci) { ESP_LOGI(TAG, "Classic: %s is not a known dump - skipped", p); continue; }
+            bool dup = false;
+            for (int i = 0; i < n; i++) if (out[i].ci == ci || !strcasecmp(out[i].file, ent->d_name)) dup = true;
+            if (dup) { ESP_LOGW(TAG, "Classic: %s is the same game as a file found earlier - skipped", p); continue; }
+            snprintf(out[n].file, sizeof out[n].file, "%s", ent->d_name);
+            snprintf(out[n].dir, sizeof out[n].dir, "%s", subs[d]);
+            out[n].ci = ci;
+            out[n].order = 0;
+            for (int k = 0; k < cls_known_count(); k++) if (cls_known(k) == ci) out[n].order = k;
+            n++;
+        }
+        closedir(dir);
+    }
+    if (s_rom_sort == 1) {                            /* ROM FOLDERS AUTO: loose classics into roms/CLASSIC/ */
+        for (int i = 0; i < n; i++) {
+            if (out[i].dir[0]) continue;
+            char from[160], to[160];
+            snprintf(from, sizeof from, "/sdcard/roms/%s", out[i].file);
+            snprintf(to, sizeof to, "/sdcard/roms/CLASSIC/%s", out[i].file);
+            mkdir("/sdcard/roms/CLASSIC", 0777);
+            struct stat st;
+            if (stat(to, &st) == 0) continue;
+            if (rename(from, to) == 0) { snprintf(out[i].dir, sizeof out[i].dir, "CLASSIC"); ESP_LOGI(TAG, "ROM folders: %s -> roms/CLASSIC/", out[i].file); }
+        }
+    }
+    memset(s_dm_path, 0, sizeof s_dm_path); memset(s_dm_crc, 0, sizeof s_dm_crc);   /* (Digimon battle opponents) */
+    for (int i = 0; i < n; i++) {
+        const uint32_t c = out[i].ci->crc;
+        for (int k = 0; k < 4; k++) {
+            if (c != DM_CRC[k] && !(k == 0 && c == DM_CRC_V1ES && s_dm_crc[0] != DM_CRC[0])) continue;
+            snprintf(s_dm_path[k], sizeof s_dm_path[k], "/sdcard/roms/%s%s%s", out[i].dir, out[i].dir[0] ? "/" : "", out[i].file);
+            s_dm_crc[k] = c;
+        }
+    }
+    /* SETTINGS > ROM ORDER, as in COLOUR TMGC: oldest first / newest first (same year: the table's order) / A-Z */
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0; j--) {
+            const ClsRom *a = &out[j - 1], *b = &out[j];
+            int ka = atoi(a->ci->year), kb = atoi(b->ci->year);
+            if (s_rom_order == 1) { ka = -ka; kb = -kb; }
+            int c = s_rom_order == 2 ? strcmp(a->ci->name, b->ci->name) : ka != kb ? ka - kb : a->order - b->order;
+            if (c <= 0) break;
+            ClsRom t = out[j]; out[j] = out[j - 1]; out[j - 1] = t;
+        }
+    return n;
+}
+static void classic_menu(void)
+{
+    static EXT_RAM_BSS_ATTR ClsRom roms[24];
+    int n = cls_scan(roms, 24);
+    ESP_LOGI(TAG, "Found %d classic ROM(s)", n);
+    if (!n) {
+        static const char *const L[] = { "NO CLASSIC ROMS FOUND.", "", "PUT THEM IN THE SD CARD'S", "ROMS FOLDER (OR", "ROMS/CLASSIC)." };
+        const int nl = sizeof L / sizeof L[0];
+        vlcd_clear(0);
+        vlcd_title(IC_CLASSIC " CLASSIC TMGC");
+        vlcd_rect(6, 44, VL - 12, 10 + nl * 11, 1);
+        for (int i = 0; i < nl; i++) vlcd_text_small_center(50 + i * 11, L[i], 2);
+        vlcd_text_center(134, "C:BACK", 1);
+        vlcd_clock(); vlcd_battery(); vlcd_present();
+        while (keys_poll()) vTaskDelay(pdMS_TO_TICKS(10));
+        while (!(keys_poll() & 6)) vTaskDelay(pdMS_TO_TICKS(10));
+        return;
+    }
+    static const char *items[24], *years[24];
+    for (int i = 0; i < n; i++) { items[i] = roms[i].ci->name; years[i] = roms[i].ci->year; }   /* year on the highlighted row, as in COLOUR TMGC */
+    static int sel;
+    if (sel >= n) sel = 0;
+    while (1) {
+        s_list_right = years;
+        int r = run_list(IC_CLASSIC " CLASSIC TMGC", items, n, sel);
+        s_list_right = NULL;
+        if (r < 0) return;
+        sel = r;
+        char path[160];
+        if (roms[r].dir[0]) snprintf(path, sizeof path, "/sdcard/roms/%s/%s", roms[r].dir, roms[r].file);
+        else snprintf(path, sizeof path, "/sdcard/roms/%s", roms[r].file);
+        if (cls_start(path, roms[r].file, roms[r].ci)) { game_loop(); if (s_low_exit) low_battery_screen(); game_broken_screen(); }
+    }
+}
 
 /* Option picker with an explanation (2026-11-22, owner: SIZE shows the size, DISPLAY explains each mode):
  * A = next option, B = use it, C = back unchanged. info() draws the explanation for the highlighted option
@@ -4815,16 +7020,34 @@ static int option_pick(const char *title, const char *const *names, int n, int c
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
+#if CONFIG_TAMANEST_BOARD_LCD154
+/* 1.54-inch board (2026-12-05): TamaNest draws a 480 x 480 screen and the panel shows it at half size, so every size is
+ * a fraction of a panel pixel per game pixel (soft edges). Tried and dropped by the owner: 1:1 (too small) and crisp
+ * LARGE / FULL with some 1-pixel rows (too noticeable). */
+#define SIZE_N 3
+static const char *const SIZE_NAME[SIZE_N] = { "NORMAL", "LARGE", "FULL" };
+static const int SIZE_Q[SIZE_N] = { 12, 14, 15 };
+static const int SIZE_GW[SIZE_N] = { 40, 44, 48 };
+static const char *const SIZE_T[SIZE_N][4] = { { "80% OF SCREEN", "SOFT EDGES", "1.5 PX EACH", "SHOWS EXTRAS" },
+                                                 { "93% OF SCREEN", "SOFT EDGES", "1.75 PX EACH", "EXTRAS HIDDEN" },
+                                                 { "ALL OF SCREEN", "SOFT EDGES", "1.88 PX EACH", "EXTRAS HIDDEN" } };
+#else
+#define SIZE_N 3
+static const char *const SIZE_NAME[SIZE_N] = { "PERFECT", "LARGE", "FULL" };
+static const int SIZE_Q[SIZE_N] = { 12, 14, 15 };
+static const int SIZE_GW[SIZE_N] = { 40, 44, 48 };   /* borders 4 / 2 / 0 px, whole 4 px grid cells */
+static const char *const SIZE_T[SIZE_N][4] = { { "80% OF SCREEN", "SHARPEST", "EVEN PIXELS", "SHOWS EXTRAS" },
+                                                 { "93% OF SCREEN", "BIGGER", "UNEVEN PIXELS", "EXTRAS HIDDEN" },
+                                                 { "ALL OF SCREEN", "BIGGEST", "UNEVEN PIXELS", "EXTRAS HIDDEN" } };
+#endif
+static int size_index(void) { for (int i = 0; i < SIZE_N; i++) if (SIZE_Q[i] == s_size_q) return i; return 0; }
 static void size_info(int k)                       /* a little picture of the screen and the game on it */
 {
     /* Inside the info box (x 6..154, y 72..129); texts end before x ~150 (the panel edge hides the outer pixels). */
-    static const int GW[3] = { 40, 44, 48 };      /* PERFECT / LARGE / FULL: borders 4 / 2 / 0 px, whole 4 px grid cells */
-    static const char *const T[3][4] = { { "80% OF SCREEN", "SHARPEST", "EVEN PIXELS", "SHOWS EXTRAS" },
-                                         { "93% OF SCREEN", "BIGGER", "UNEVEN PIXELS", "EXTRAS HIDDEN" },
-                                         { "ALL OF SCREEN", "BIGGEST", "UNEVEN PIXELS", "EXTRAS HIDDEN" } };
     const int X = 13, Y = 77, S = 48;
-    vlcd_rect(X, Y, S, S, k == 0 ? 3 : 1);         /* shell (PERFECT) or the black border (box shade, so the outline stays thin) */
-    int g = GW[k], gx = X + (S - g) / 2, gy = Y + (S - g) / 2;
+    const bool extras = SIZE_Q[k] <= 12;
+    vlcd_rect(X, Y, S, S, extras ? 3 : 1);         /* shell (extras shown) or the black border (box shade, so the outline stays thin) */
+    int g = SIZE_GW[k], gx = X + (S - g) / 2, gy = Y + (S - g) / 2;
     vlcd_rect(gx, gy, g, g, 0);                     /* the game picture with a faint pixel grid */
     for (int i = 4; i < g; i += 4) { vlcd_rect(gx + i, gy, 1, g, 3); vlcd_rect(gx, gy + i, g, 1, 3); }
     /* outline drawn last (the game picture fills the whole box at FULL); rounded by leaving out the corner pixel */
@@ -4832,7 +7055,7 @@ static void size_info(int k)                       /* a little picture of the sc
     vlcd_rect(X - 1, Y, 1, S, 2); vlcd_rect(X + S, Y, 1, S, 2);
     for (int i = 0; i < 4; i++) {                   /* one statement per line, each with a bullet */
         vlcd_rect(70, Y + 5 + i * 11, 2, 2, 2);
-        vlcd_text_small(75, Y + 3 + i * 11, T[k][i], 2, false);
+        vlcd_text_small(75, Y + 3 + i * 11, SIZE_T[k][i], 2, false);
     }
 }
 static void display_info(int k)
@@ -4881,23 +7104,46 @@ static void loader_pick(void)
 }
 static void size_pick(void)
 {
-    static const char *const N[3] = { "PERFECT", "LARGE", "FULL" };
-    static const int Q[3] = { 12, 14, 15 };
-    int cur = s_size_q == 15 ? 2 : s_size_q == 14 ? 1 : 0;
-    int r = option_pick(IC_SIZE " SIZE", N, 3, cur, size_info);
-    if (r >= 0 && r != cur) { s_size_q = Q[r]; size_tables(); colour_lut_build(); save_flag("size", s_size_q); }
+    int cur = size_index();
+    int r = option_pick(IC_SIZE " SIZE", SIZE_NAME, SIZE_N, cur, size_info);
+    if (r >= 0 && r != cur) { s_size_q = SIZE_Q[r]; size_tables(); colour_lut_build(); save_flag("size", s_size_q); }
 }
 static void display_pick(void)
 {
     int r = option_pick(IC_ROWS " DISPLAY", DRAW_MODE_NAME, 3, s_draw_mode, display_info);
     if (r >= 0 && r != s_draw_mode) { s_draw_mode = r; save_flag("drawmode", s_draw_mode); }
 }
-
-
-static void flip_toggle(void)                     /* ORIENTATION: buttons on top / at the bottom */
+/* AUDIO (2026-12-08, Rurounik's sound modes): per game, chosen in the quick menu; the picker explains each mode, B puts
+ * it on at once (the game's next sound uses it). ORIGINAL is not stored (the key is erased). */
+static const char *const AUDIO_NAME[CL_AUDIO_COUNT] = { "ORIGINAL", "FILTERED", "ENHANCED" };
+static void audio_info(int k)
 {
-    s_flip = !s_flip;
-    bsp_display_rotation_set(s_flip ? BSP_DISPLAY_ROTATE_90 : BSP_DISPLAY_ROTATE_270);
+    static const char *const T[3][4] = {
+        { "TAMANEST'S OWN SOUND:", "A PLAIN BUZZER TONE.", "MEETS/ON: MATCHED TO", "A REAL TOY'S BUZZER." },
+        { "SOFT AND ROUND, WITH", "NO HARSH EDGE. A BIT", "QUIETER. NICE FOR", "QUIET ROOMS AT NIGHT." },
+        { "BRIGHTER AND LOUDER,", "STILL WITHOUT THE", "HARSH EDGE. GOOD FOR", "NOISY PLACES." } };
+    for (int i = 0; i < 4; i++) vlcd_text_small_center(79 + i * 11, T[k][i], 2);
+}
+static void audio_pick(void)
+{
+    int r = option_pick(IC_AUDIO " AUDIO", AUDIO_NAME, CL_AUDIO_COUNT, s_audio_mode, audio_info);
+    if (r < 0 || r == s_audio_mode) return;
+    s_audio_mode = (uint8_t)r;
+    char k[16]; audio_key(k, sizeof k, s_audio_file);
+    nvs_handle_t nvs;
+    if (nvs_open("settings", NVS_READWRITE, &nvs) == ESP_OK) {
+        if (r == CL_AUDIO_ORIGINAL) nvs_erase_key(nvs, k); else nvs_set_i32(nvs, k, r);
+        nvs_commit(nvs); nvs_close(nvs);
+    }
+    ESP_LOGI(TAG, "AUDIO for %s: %s", s_audio_file, AUDIO_NAME[r]);
+}
+
+
+static void flip_toggle(void)                     /* BUTTONS: top -> right -> bottom -> left -> top (a quarter turn each) */
+{
+    static const int NEXT[4] = { OR_RIGHT, OR_LEFT, OR_TOP, OR_BOTTOM };
+    s_flip = NEXT[s_flip];
+    orient_apply();
     nvs_handle_t nvs;
     if (nvs_open("settings", NVS_READWRITE, &nvs) == ESP_OK) {
         nvs_set_i32(nvs, "flip", s_flip);
@@ -5051,7 +7297,7 @@ static void saturation_edit(bool in_game)
     static const int ST[] = { 50, 60, 70, 80, 90, 100 };
     const int n = 6;
 #endif
-    bool live = in_game && s_size_q == 12 && s_emu && s_emu->lcd.disp_on && s_emu->lcd.sleep_out;
+    bool live = in_game && s_size_q <= 12 && s_emu && s_emu->lcd.disp_on && s_emu->lcd.sleep_out;
     if (!live) {
         if (level_edit(IC_SATUR " SATURATION", ST, n, s_colour, sat_apply) >= 0) save_flag("colour", s_colour);
         return;
@@ -5074,6 +7320,7 @@ static void saturation_edit(bool in_game)
             s_present_on = true;
             xSemaphoreGive(s_present_req);
         }
+        if (!game_scr_on()) { ESP_LOGI(TAG, "Saturation slider closed: the game switched its screen off"); break; }
         uint8_t down = keys_poll();
         int64_t now = esp_timer_get_time();
         if (down & 4) break;
@@ -5085,8 +7332,7 @@ static void saturation_edit(bool in_game)
         if (step && k + step >= 0 && k + step < n) { k += step; sat_apply(ST[k]); redraw = true; }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
-    s_present_on = false;                            /* back to the menu (it covers the whole panel again) */
-    while (s_presenting) vTaskDelay(pdMS_TO_TICKS(2));
+    live_pick_end();                                 /* back to the menu (it covers the whole panel again) */
     if (k != start) save_flag("colour", s_colour);
 }
 static void sound_edit(void)
@@ -5221,7 +7467,7 @@ static bool edit_datetime(void)
     /* Years offered: from last year to 24 years ahead, counted from the clock's year (or, if the clock is
      * not set, the year this firmware was built), so the list moves on with time and never gets long. */
     const int build_year = atoi(&__DATE__[7]);
-    bool clock_ok = rtc_read(&t, &lost) && !lost && t.year >= build_year - 1 && t.year <= 2099;
+    bool clock_ok = rtc_read(&t, &lost) && (!lost || rtc_restored()) && t.year >= build_year - 1 && t.year <= 2099;   /* (1.54: from the remembered time) */
     const int year_lo = (clock_ok ? t.year : build_year) - 1;
     if (!clock_ok) t = (rtc_time_t){ build_year, 1, 1, 12, 0, 0 };
     int field = 0;                                     /* 0 year, 1 month, 2 day, 3 hour, 4 minute */
@@ -5303,14 +7549,25 @@ static void startup_time_check(void)
         if (!fresh) return;
     }
     ESP_LOGI(TAG, "Asking to set the clock (%s)", ok ? "new install" : "clock lost its time");
-    char keep[24];
-    if (ok) snprintf(keep, sizeof keep, "  KEEP %d:%02d %s", (t.hour + 11) % 12 + 1, t.minute, t.hour >= 12 ? "PM" : "AM");
-    else snprintf(keep, sizeof keep, "  LATER");
+    char keep[40];
+    const bool restored = !ok && rtc_restored();      /* LCD 1.54: running on from the time it was switched off */
+    static const char *const MON[12] = { "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC" };
+    if (ok) snprintf(keep, sizeof keep, IC_PLAY " KEEP %d:%02d %s", (t.hour + 11) % 12 + 1, t.minute, t.hour >= 12 ? "PM" : "AM");
+    else if (restored) snprintf(keep, sizeof keep, IC_PLAY " CONTINUE FROM\n%s %d, %d:%02d %s", MON[(t.month + 11) % 12], t.day,
+                                (t.hour + 11) % 12 + 1, t.minute, t.hour >= 12 ? "PM" : "AM");
+    else snprintf(keep, sizeof keep, IC_LATER " LATER");
     const char *const items[3] = { IC_WIFI " FROM INTERNET", IC_CLOCK " BY HAND", keep };
+    s_list_sep = 2;                                   /* KEEP / CONTINUE FROM / LATER under a line (owner 2026-12-05) */
     int r = run_list(IC_CLOCK " SET THE TIME?", items, 3, 0);
+    s_list_sep = -1;
     save_flag("welcomed", 1);                          /* also creates the settings: not asked again */
     if (r == 0) time_from_internet();
     else if (r == 1) edit_datetime();
+    else if (r == 2 && restored) {                     /* keep the remembered time (it ran on since start-up) */
+        rtc_time_t now_t; bool l2;
+        if (rtc_read(&now_t, &l2)) { rtc_write(&now_t); sys_time_from_rtc(); }
+        ESP_LOGI(TAG, "Clock continues from the time it was switched off");
+    }
 }
 
 
@@ -5353,9 +7610,12 @@ static void game_restart(void)
 /* Quick menu over a running game (C held 2 s): screen and sound settings. The game keeps running behind it
  * (its keys are released, its picture is not shown); C closes the menu and the game screen comes back. */
 #if TL_RAMDUMP == 3
+static bool emu_call(void (*fn)(void *), void *arg);
+static void t18_ram_job(void *a) { t18g_ram_copy(a); }
 /* Investigation (hunger/happiness): opening the quick menu prints the game's RAM (A0RAM, IVRAM, DSTRAM). */
 static void ram_snapshot(void)
 {
+    if (s_cls) { ESP_LOGW(TAG, "Snapshot: not available for classic games yet"); return; }
     static int n;
     static uint8_t *ram; static uint16_t *scr;
     n++;
@@ -5363,6 +7623,44 @@ static void ram_snapshot(void)
     if (!scr) scr = heap_caps_malloc(GRAM_W * GRAM_H * 2, MALLOC_CAP_SPIRAM);
     if (!ram || !scr) return;
     memcpy(scr, s_ready, GRAM_W * GRAM_H * 2);    /* grab first (the game moves on while we print) */
+    if (s_t18) {   /* Meets / On (2026-12-05): the Param block (pet data, 0x200 bytes) and the screen.
+                    * /sdcard/snaps/<rom>_NN.bin = "SNAPT182" + Param address (32 bit) + 0x200 bytes + screen (RGB565)
+                    * + the game's whole RAM (128 KB at 0xF8000000, 2026-12-06; only in the file) */
+        static uint8_t *gram;
+        if (!gram) gram = heap_caps_malloc(T18G_RAM_BYTES, MALLOC_CAP_SPIRAM);
+        bool have_ram = gram && emu_call(t18_ram_job, gram);
+        uint32_t pa = t18g_param_addr();
+        for (int i = 0; i < 0x200; i++) { int v = t18g_param_rd((uint32_t)i, 1); ram[i] = v < 0 ? 0 : (uint8_t)v; }
+        mkdir("/sdcard/snaps", 0777);
+        char base[48]; snprintf(base, sizeof base, "%s", s_game_file);
+        char *dot = strrchr(base, '.'); if (dot) *dot = 0;
+        char path[96];
+        for (int k = 1; k < 1000; k++) {
+            snprintf(path, sizeof path, "/sdcard/snaps/%s_%02d.bin", base, k);
+            FILE *t = fopen(path, "rb");
+            if (!t) break;
+            fclose(t);
+        }
+        FILE *f = fopen(path, "wb");
+        if (f) { fwrite(have_ram ? "SNAPT182" : "SNAPT181", 1, 8, f); fwrite(&pa, 4, 1, f); fwrite(ram, 1, 0x200, f); fwrite(scr, 2, GRAM_W * GRAM_H, f);
+                 if (have_ram) fwrite(gram, 1, T18G_RAM_BYTES, f);
+                 fclose(f);
+                 ESP_LOGI(TAG, "Snapshot %d saved as %s", n, path); }
+        printf("SNAP %d BEGIN\n", n);
+        for (int o = 0; o < 0x200; o += 32) {
+            printf("P%d %08lx:", n, (unsigned long)(pa + (uint32_t)o));
+            for (int j = 0; j < 32; j++) printf(" %02x", ram[o + j]);
+            printf("\n");
+        }
+        for (int y = 0; y < GRAM_H; y++) {
+            printf("G%d %03d:", n, y);
+            for (int x = 0; x < GRAM_W; x++) printf(" %04x", scr[y * GRAM_W + x]);
+            printf("\n");
+            if ((y & 7) == 7) vTaskDelay(pdMS_TO_TICKS(5));
+        }
+        printf("SNAP %d END\n", n);
+        return;
+    }
     memcpy(ram, s_emu->a0ram, A0RAM_MAX); memcpy(ram + A0RAM_MAX, s_emu->ivram, IVRAM_MAX);
     memcpy(ram + A0RAM_MAX + IVRAM_MAX, s_emu->dstram, DSTRAM_MAX);
     {   /* also kept on the SD card (2026-11-22: a session's snapshots were lost when the log recorder was off):
@@ -5409,11 +7707,9 @@ static void ram_snapshot(void)
 /* GOTCHI POINTS editor (2026-11-22, owner: an EZGOTCHI-like option): 5 digits, A = next digit, B = digit + 1 (hold to
  * repeat), C = done. Written into the game's RAM (CARE table) when leaving, if changed; the game keeps it in its
  * own save like any points it earns. */
-static void points_edit(const CareInfo *c)
+static uint32_t points_edit(uint32_t v0, uint32_t vmax)   /* returns the new value (v0 = unchanged) */
 {
-    uint8_t *p = care_p(s_emu, c->pts);
-    uint32_t v0 = p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
-    if (v0 > 99999) v0 = 99999;
+    if (v0 > vmax) v0 = vmax;
     int d[5];
     for (int i = 4, t = (int)v0; i >= 0; i--, t /= 10) d[i] = t % 10;
     int k = 0;
@@ -5451,15 +7747,36 @@ static void points_edit(const CareInfo *c)
     }
     uint32_t v = 0;
     for (int i = 0; i < 5; i++) v = v * 10 + (uint32_t)d[i];
-    if (v != v0) {
-        p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = 0;
-        ESP_LOGI(TAG, "Gotchi Points %lu -> %lu", (unsigned long)v0, (unsigned long)v);
-    }
+    if (v > vmax) v = vmax;                       /* Meets / On: 65535 at most */
+    if (v != v0) ESP_LOGI(TAG, "Gotchi Points %lu -> %lu", (unsigned long)v0, (unsigned long)v);
+    return v;
+}
+static void pts_job(void *a)                       /* emulator task: write the Gotchi Points */
+{
+    uint32_t v = *(uint32_t *)a;
+    if (s_t18) { t18g_param_wr(0x20, v, 2); return; }
+    const CareInfo *c = care_find(s_emu);
+    if (!c) return;
+    uint8_t *p = care_p(s_emu, c->pts);
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = 0;
 }
 
 /* EZCARE (2026-11-22, as Paramix-Studio's TamaEmu does it): hunger up to full, happiness up to the game's current
  * maximum (medals / Happy Symbols / puzzle pieces), sickness cured where the flag is known (Plus Color, iD L);
  * never lowers anything. A pet that is not sick is left as it is (the flag bytes are already 0). */
+static void full_care_t18(void *a)                 /* emulator task (Paramix Studio's FULL CARE for T18Emu) */
+{
+    (void)a;
+    int st = t18g_param_rd(0x52, 1), fl = t18g_param_rd(0x16, 1);
+    if (st < 1 || fl < 0 || (fl & 0x10)) return;  /* egg, or the pet has left */
+    int cap = st >= 4 ? 100 : 30;
+    ESP_LOGI(TAG, "Full care (Meets/On): hunger %d -> 6, mood %d -> %d, flags %02x", t18g_param_rd(0x05, 1),
+             t18g_param_rd(0x11, 1), cap, fl);
+    if (t18g_param_rd(0x05, 1) < 6) { t18g_param_wr(0x05, 6, 1); t18g_param_wr(0x06, 0, 2); }
+    if (t18g_param_rd(0x11, 1) < cap) t18g_param_wr(0x11, (uint32_t)cap, 1);
+    if (fl & 0x81) { t18g_param_wr(0x16, (uint32_t)(fl & 0x7E), 1); t18g_param_wr(0x18, 0, 2); }   /* sick, toothache */
+    t18g_param_wr(0x0C, (uint32_t)(t18g_param_rd(0x0C, 1) & ~0x0B), 1);   /* its calls: hunger 1, mood 2, sick 8 */
+}
 static void full_care(const CareInfo *c)
 {
     uint8_t *h = care_p(s_emu, c->hun), *p = care_p(s_emu, c->hap);
@@ -5500,7 +7817,8 @@ static void game_save_now(void)                       /* a save between run chun
 static const char *dlc_game_dir(void)                 /* SD:/DLC/<this> for the running game */
 {
     RomModel b = rom_base(s_game_file);
-    return b == M_ID ? "ID" : b == M_IDL ? "IDL" : b == M_PS ? "PS" : b == M_4U ? "4U" : b == M_4UP ? "4UPLUS" : NULL;
+    return b == M_ID ? "ID" : b == M_IDL ? "IDL" : b == M_PS ? "PS" : b == M_4U ? "4U" : b == M_4UP ? "4UPLUS"
+         : (b == M_ON || b == M_MEETS || b == M_SOME) ? "ON" : NULL;          /* Meets and On: the same MyMeets records */
 }
 static uint32_t fnv32(const uint8_t *p, size_t n) { uint32_t h = 2166136261u; while (n--) h = (h ^ *p++) * 16777619u; return h; }
 
@@ -5512,7 +7830,7 @@ static void job_state(void *a)
 {
     DlcState *st = a;
     st->nh = 0;
-    uint8_t *buf = heap_caps_malloc(0x8000, MALLOC_CAP_SPIRAM);
+    uint8_t *buf = heap_caps_malloc(0x10000, MALLOC_CAP_SPIRAM);   /* (Meets/On locations are ~32 KB) */
     for (int i = 0; i < dlc_kind_count(st->d) && i < 24; i++) {
         const DlcKind *k = dlc_kind_at(st->d, i);
         st->used[i] = 0;
@@ -5521,8 +7839,8 @@ static void job_state(void *a)
             if (!dlc_slot(s_emu, k, s, h, sizeof h)) continue;
             st->used[i]++;
             size_t len = ((size_t)h[0x48] << 24) | ((size_t)h[0x49] << 16) | ((size_t)h[0x4A] << 8) | h[0x4B];
-            if (buf && len >= 0x60 && len <= k->slotsz && len <= 0x8000 && st->nh < DLC_MAX_INST) {
-                tc_rom_export(s_emu, k->base + (uint32_t)s * k->slotsz, buf, (uint32_t)len);
+            if (buf && len >= 0x60 && len <= k->slotsz && len <= 0x10000 && st->nh < DLC_MAX_INST) {
+                dlc_read(s_emu, k, s, buf, len);
                 st->hash[st->nh++] = fnv32(buf, len);
             }
         }
@@ -5545,6 +7863,23 @@ static void dlc_message(const char *l1, const char *l2)
     vlcd_clock(); vlcd_battery(); vlcd_present();
     while (!(keys_poll() & 4)) vTaskDelay(pdMS_TO_TICKS(10));
 }
+static bool dlc_ask_odd(void)                        /* a record with a wrong check sum: add it anyway? */
+{
+    vlcd_clear(0);
+    vlcd_title(IC_DLC " DLC");
+    vlcd_rect(6, 46, VL - 12, 48, 1);
+    vlcd_text_small_center(54, "THIS FILE'S CHECK NUMBER", 2);
+    vlcd_text_small_center(66, "IS WRONG (OFTEN A FAN-MADE", 2);
+    vlcd_text_small_center(78, "ITEM). ADD IT ANYWAY?", 2);
+    vlcd_text_center(134, "B:YES  C:NO", 1);
+    vlcd_clock(); vlcd_battery(); vlcd_present();
+    while (1) {
+        int k = keys_poll();
+        if (k & 2) return true;
+        if (k & 4) return false;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
 static void dlc_wait_screen(const char *l1)
 {
     vlcd_clear(0); vlcd_title(IC_DLC " DLC"); vlcd_rect(6, 50, VL - 12, 24, 1); vlcd_text_small_center(58, l1, 2);
@@ -5553,7 +7888,7 @@ static void dlc_wait_screen(const char *l1)
 
 /* one folder: subfolders, then files (name, store, state) */
 #define DLC_MAX_ENT 200
-typedef struct { char fname[64]; char name[20]; bool dir; int kind; uint32_t hash; uint8_t state; } DlcEnt;
+typedef struct { char fname[64]; char name[20]; bool dir; bool odd; int kind; uint32_t hash; uint8_t state; } DlcEnt;   /* odd: wrong check sum */
 enum { DS_NEW, DS_ADDED, DS_FULL, DS_NOSTORE, DS_BAD };
 static DlcEnt *s_dent;
 static int s_dent_n;
@@ -5579,8 +7914,15 @@ static void dlc_read_dir(const DlcDevice *d, const char *dir)
         }
         char path[192]; snprintf(path, sizeof path, "%s/%s", dir, ent->d_name);
         uint8_t *p; size_t len; const char *why;
-        if (dlc_extract(path, &p, &len, &why)) continue;   /* not a DLC file */
         char *dot = strrchr(nm, '.'); if (dot) *dot = 0;
+        if (dlc_extract(path, &p, &len, &why)) {
+            /* a record whose check sum does not add up (often a fan-made / hand-edited item): listed with a "!" and
+             * added only after asking; anything else (pictures, notes) stays hidden */
+            if (strcmp(why, "DAMAGED FILE") != 0 || dlc_extract2(path, &p, &len, &why, true)) continue;
+            e->odd = true;
+            ESP_LOGW(TAG, "DLC: %s: the record's check sum is wrong (fan-made?) - added only if chosen", path);
+        }
+        if (s_t18) { char gn[32]; if (dlc_name_t18(p, len, gn, sizeof gn)) snprintf(nm, sizeof nm, "%s", gn); }
         if (!name_ascii(nm) || !nm[0]) { dlc_name(p, len, nm, sizeof nm); if (!nm[0]) snprintf(nm, sizeof nm, "DLC %d", nfile + 1); }
         snprintf(e->name, sizeof e->name, "%s", nm);
         const char *label;
@@ -5608,14 +7950,15 @@ static void dlc_states(const DlcDevice *d)            /* ADDED / FULL from what 
         for (int h = 0; h < s_dst->nh; h++) if (s_dst->hash[h] == e->hash) e->state = DS_ADDED;
         if (e->state == DS_NEW)
             for (int k = 0; k < dlc_kind_count(d); k++)
-                if (dlc_kind_at(d, k)->kind == e->kind && s_dst->used[k] >= dlc_kind_at(d, k)->nslots) e->state = DS_FULL;
+                if (dlc_kind_at(d, k)->kind == e->kind && e->kind != 103 && e->kind != 104 && s_dst->used[k] >= dlc_kind_at(d, k)->nslots)
+                    e->state = DS_FULL;                   /* (Meets / On room: a new one replaces the old one) */
     }
 }
 static int dlc_install_ent(const DlcDevice *d, const char *dir, DlcEnt *e)
 {
     char path[192]; snprintf(path, sizeof path, "%s/%s", dir, e->fname);
     uint8_t *p; size_t len; const char *why;
-    if (dlc_extract(path, &p, &len, &why)) { e->state = DS_BAD; return -2; }
+    if (dlc_extract2(path, &p, &len, &why, e->odd)) { e->state = DS_BAD; return -2; }
     DlcJob j = { .k = dlc_kind(d, e->kind), .p = p, .len = len, .r = -2 };
     if (j.k) emu_call(job_install, &j);
     free(p);
@@ -5639,20 +7982,21 @@ static bool dlc_browse(const DlcDevice *d, const char *dir, const char *title)  
     if (n == 0) { char l2[48]; snprintf(l2, sizeof l2, "IN SD:%s", dir + 7); dlc_message("NO DLC FILES", l2); free(ents); free(rows); free(items); return false; }
     while (1) {
         int nnew = 0, nfiles = 0;
-        for (int i = 0; i < n; i++) if (!ents[i].dir) { nfiles++; if (ents[i].state == DS_NEW) nnew++; }
+        for (int i = 0; i < n; i++) if (!ents[i].dir) { nfiles++; if (ents[i].state == DS_NEW && !ents[i].odd && ents[i].kind != 103 && ents[i].kind != 104) nnew++; }
         int m = 0, first = 0;
         if (nfiles) { char v[8]; snprintf(v, sizeof v, "%d", nnew); list_item(rows[m], 24, "ADD ALL NEW", v); items[m] = rows[m]; m++; first = 1; }
         static const char *const ST[] = { "NEW", "ADDED", "FULL", "-", "BAD" };
         for (int i = 0; i < n; i++) {
             char nm[18]; snprintf(nm, sizeof nm, "%.*s", ents[i].dir ? 16 : 13, ents[i].name);
-            list_item(rows[m], 24, nm, ents[i].dir ? ">" : ST[ents[i].state]);
+            char stt[8]; snprintf(stt, sizeof stt, "%s%s", ST[ents[i].state], ents[i].odd && ents[i].state != DS_BAD ? "!" : "");
+            list_item(rows[m], 24, nm, ents[i].dir ? ">" : stt);
             items[m] = rows[m]; m++;
         }
         int r = run_list_refresh(title, items, m, &sel, 0);
         if (r < 0) break;
         if (first && r == 0) {                        /* ADD ALL NEW in this folder */
             int ok = 0, full = 0;
-            for (int i = 0; i < n; i++) if (!ents[i].dir && ents[i].state == DS_NEW) {
+            for (int i = 0; i < n; i++) if (!ents[i].dir && ents[i].state == DS_NEW && !ents[i].odd && ents[i].kind != 103 && ents[i].kind != 104) {   /* (rooms, locations, odd files: one at a time) */
                 int x = dlc_install_ent(d, dir, &ents[i]);
                 if (x == 0) ok++; else if (x == -1) full++;
             }
@@ -5674,6 +8018,7 @@ static bool dlc_browse(const DlcDevice *d, const char *dir, const char *title)  
         }
         const DlcKind *k = dlc_kind(d, e->kind);
         if (e->state == DS_NEW) {
+            if (e->odd && !dlc_ask_odd()) continue;
             int x = dlc_install_ent(d, dir, e);
             if (x == 0) changed = true;
             emu_call(job_state, s_dst);
@@ -5693,11 +8038,12 @@ typedef struct { const DlcKind *k; int n; int slots[24]; char names[24][20]; } D
 static void job_list(void *x)                         /* the occupied slots of a store, with names */
 {
     DlcCat *c = x;
-    uint8_t h[0x60];
+    uint8_t h[0x80];
     c->n = 0;
     for (int s = 0; s < c->k->nslots && s < 24; s++) {
         if (!dlc_slot(s_emu, c->k, s, h, sizeof h)) continue;
-        char nm[32]; dlc_name(h, sizeof h, nm, sizeof nm);
+        char nm[32];
+        if (!(s_t18 && dlc_name_t18(h, sizeof h, nm, sizeof nm))) dlc_name(h, sizeof h, nm, sizeof nm);
         if (!nm[0]) snprintf(nm, sizeof nm, "ITEM %d", s + 1);
         snprintf(c->names[c->n], sizeof c->names[0], "%s", nm);
         c->slots[c->n++] = s;
@@ -5735,7 +8081,7 @@ static bool dlc_category(const DlcKind *k)            /* the items in one store;
 }
 static void dlc_menu(void)
 {
-    const DlcDevice *d = dlc_device(s_emu);
+    const DlcDevice *d = s_t18 ? dlc_device_t18() : dlc_device(s_emu);
     const char *gd = dlc_game_dir();
     if (!d || !gd) { dlc_message("THIS GAME HAS NO DLC", "STORES WE KNOW OF (YET)."); return; }
     if (!s_dent) s_dent = heap_caps_calloc(DLC_MAX_ENT, sizeof(DlcEnt), MALLOC_CAP_SPIRAM);
@@ -5770,14 +8116,171 @@ static void dlc_menu(void)
     if (changed) { dlc_wait_screen("SAVING..."); game_save_now(); }
 }
 
-static void pet_tools_menu(const CareInfo *c)
+/* FIGURES menu (2026-12-08, after Rurounik's ClassicDLC21; reading/remembering: fig_read, fig_remember above) */
+#define FIG_FILES 40
+typedef struct { uint8_t *p; uint32_t n; } FigJob;
+static void fig_job(void *a) { FigJob *j = a; cls_figure(j->p, j->n); }
+static void fig_message(const char *l1, const char *l2)
+{
+    vlcd_clear(0); vlcd_title(IC_DLC " FIGURES"); vlcd_rect(6, 50, VL - 12, 36, 1);
+    vlcd_text_small_center(58, l1, 2);
+    if (l2) vlcd_text_small_center(70, l2, 2);
+    vlcd_text_center(134, "C:BACK", 1);
+    vlcd_clock(); vlcd_battery(); vlcd_present();
+    while (!(keys_poll() & 4)) vTaskDelay(pdMS_TO_TICKS(10));
+}
+/* The figure's number is byte 0x14 of its chip (checked 2026-12-08 against all 15 dumps we have: it matches the
+ * numbers in their file names), so the list shows the character's name whatever the file is called. */
+static const char *fig_char_name(int id)
+{
+    static const char *const N[] = { NULL, NULL, NULL, "MAMETCHI", "MEMETCHI", "KUCHIPATCHI", "CHAMAMETCHI", "VIOLETCHI",
+        "RINGOTCHI", "KUROMAMETCHI", "SEBIRETCHI", "PONYTCHI", "ICHIGOTCHI", "SHIMASHIMATCHI", "MAKIKO" };
+    if (id == 0xFE) return "DEBUG FIGURE";
+    return id >= 0 && id < (int)(sizeof N / sizeof N[0]) ? N[id] : NULL;
+}
+typedef struct { char rel[96]; int id; uint32_t size; } FigFile;
+static int fig_scan_dir(FigFile *ff, int nf, const char *sub)   /* .bin files in FIG_DIR[/sub]; returns the new count */
+{
+    char dir[160]; snprintf(dir, sizeof dir, sub ? FIG_DIR "/%s" : FIG_DIR, sub);
+    DIR *d = opendir(dir); struct dirent *e;
+    while (d && nf < FIG_FILES && (e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.' || e->d_name[0] == '_') continue;
+        char rel[96], path[200];
+        if (snprintf(rel, sizeof rel, sub ? "%s/%s" : "%.0s%s", sub ? sub : "", e->d_name) >= (int)sizeof rel) continue;
+        snprintf(path, sizeof path, FIG_DIR "/%s", rel);
+        struct stat sb;
+        if (stat(path, &sb) != 0) continue;
+        if (S_ISDIR(sb.st_mode)) { if (!sub) nf = fig_scan_dir(ff, nf, e->d_name); continue; }   /* (one level of folders) */
+        const size_t l = strlen(e->d_name);
+        if (l < 5 || strcasecmp(e->d_name + l - 4, ".bin")) continue;
+        uint8_t h[32]; int id = -1;
+        FILE *f = fopen(path, "rb");
+        if (f && fread(h, 1, sizeof h, f) == sizeof h && h[1] == 0xAA && h[2] == 0x55 && h[17] == 0xAA && h[18] == 0x55) id = h[0x14];
+        if (f) fclose(f);
+        int i = nf++;                              /* sorted by figure number, then name; other files last */
+        while (i > 0) {
+            const FigFile *p = &ff[i - 1];
+            const int a = p->id < 0 ? 999 : p->id, b = id < 0 ? 999 : id;
+            if (a < b || (a == b && strcasecmp(p->rel, rel) <= 0)) break;
+            ff[i] = ff[i - 1]; i--;
+        }
+        snprintf(ff[i].rel, sizeof ff[i].rel, "%s", rel); ff[i].id = id; ff[i].size = (uint32_t)sb.st_size;
+    }
+    if (d) closedir(d);
+    return nf;
+}
+static bool fig_confirm(const char *now_on, const char *next)   /* B yes, C no */
+{
+    char l4[32];
+    snprintf(l4, sizeof l4, "%s?", next);
+    vlcd_clear(0); vlcd_title(IC_DLC " FIGURES"); vlcd_rect(6, 44, VL - 12, 54, 1);
+    vlcd_text_small_center(50, "DO YOU WANT TO UNLOAD", 2);
+    vlcd_text_small_center(61, now_on, 2);
+    vlcd_text_small_center(75, "TO LOAD", 2);
+    vlcd_text_small_center(86, l4, 2);
+    vlcd_text_center(134, "B:YES  C:NO", 1);
+    vlcd_clock(); vlcd_battery(); vlcd_present();
+    while (1) {
+        uint8_t k = keys_poll();
+        if (k & 2) return true;
+        if (k & 4) return false;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+static void figures_menu(void)
+{
+    static EXT_RAM_BSS_ATTR FigFile files[FIG_FILES];
+    static EXT_RAM_BSS_ATTR char rows[FIG_FILES + 1][24];
+    mkdir("/sdcard/dlc", 0777); mkdir(FIG_DIR, 0777);
+    int sel = 0;
+    while (1) {
+        const int nf = fig_scan_dir(files, 0, NULL);
+        const int st = cls_figure_state();
+        const char *items[FIG_FILES + 1]; int n = 0;
+        if (st) items[n++] = "TAKE FIGURE OFF";
+        const int first = n;
+        for (int i = 0; i < nf; i++) {
+            char nm[20];
+            const char *cn = fig_char_name(files[i].id);
+            const bool full = cn && files[i].size > 1024u * 1024u;   /* (a whole-chip dump: "FULL", as the dump folders say) */
+            int same = 0;                              /* (the same figure twice in the same kind of dump: a number) */
+            for (int k = 0; k < i; k++)
+                if (files[k].id == files[i].id && (fig_char_name(files[k].id) && files[k].size > 1024u * 1024u) == full) same++;
+            if (cn) snprintf(nm, sizeof nm, "%s%s", cn, full ? " FULL" : "");
+            else if (files[i].id >= 0) snprintf(nm, sizeof nm, "FIGURE %02d", files[i].id);
+            else {                                     /* not a figure dump: its file name */
+                const char *b = strrchr(files[i].rel, '/'); b = b ? b + 1 : files[i].rel;
+                size_t l = strlen(b) - 4; if (l > 17) l = 17;
+                memcpy(nm, b, l); nm[l] = 0;
+                for (char *c = nm; *c; c++) { *c = (char)toupper((unsigned char)*c); if ((unsigned char)*c < 32 || (unsigned char)*c > 126) *c = '?'; }
+            }
+            if (same && files[i].id >= 0) { size_t l = strlen(nm); if (l > 15) l = 15; snprintf(nm + l, sizeof nm - l, " %d", same + 1); }
+            snprintf(rows[i], sizeof rows[i], "%s%s", st && !strcmp(files[i].rel, s_fig_name) ? "*" : "", nm);
+            items[n++] = rows[i];
+        }
+        if (!nf && !st) { fig_message("NO FIGURES YET. COPY FIGURE", "DUMPS (.BIN) TO SD:/DLC/TAMAGO/"); return; }
+        s_list_sep = st && nf ? 1 : -1;
+        if (sel >= n) sel = 0;
+        int r = run_list(IC_DLC " FIGURES", items, n, sel);
+        s_list_sep = -1;
+        if (r < 0) return;
+        sel = r;
+        if (st && r == 0) {
+            static FigJob j; j.p = NULL; j.n = 0; emu_call(fig_job, &j); s_fig_name[0] = 0; fig_remember(NULL);
+            ESP_LOGI(TAG, "Figure taken off");
+            fig_message("FIGURE TAKEN OFF.", NULL);
+            continue;
+        }
+        const char *fn = files[r - first].rel;
+        const char *next_nm = rows[r - first][0] == '*' ? rows[r - first] + 1 : rows[r - first];
+        if (st && !strcmp(fn, s_fig_name)) { fig_message("THIS FIGURE IS", "ALREADY ON THE TOY."); continue; }
+        if (st) {                                  /* (owner 2026-12-08) ask before swapping figures */
+            const char *cur_nm = "THE CURRENT FIGURE";
+            for (int i = 0; i < nf; i++) if (!strcmp(files[i].rel, s_fig_name)) cur_nm = rows[i][0] == '*' ? rows[i] + 1 : rows[i];
+            if (!fig_confirm(cur_nm, next_nm)) continue;
+        }
+        uint8_t *buf; uint32_t len;
+        const int e = fig_read(fn, &buf, &len);
+        if (e) {
+            fig_message(e == 1 ? "THIS FILE IS NOT" : e == 2 ? "NOT ENOUGH MEMORY" : "COULD NOT READ",
+                        e == 1 ? "A FIGURE DUMP." : e == 2 ? "FOR THIS FIGURE." : "THE FILE.");
+            continue;
+        }
+        static FigJob j; j.p = buf; j.n = len;
+        if (!emu_call(fig_job, &j)) { free(buf); continue; }   /* (emu_call drops a job it gave up on) */
+        snprintf(s_fig_name, sizeof s_fig_name, "%s", fn);
+        fig_remember(fn);
+        ESP_LOGI(TAG, "Figure %s going on (%lu bytes used of %lu)", fn, (unsigned long)len, (unsigned long)files[r - first].size);
+        fig_message("FIGURE GOING ON.", "BACK TO THE GAME.");
+        return;
+    }
+}
+
+static void half_care_job(void *a)                 /* (dev) emulator task */
+{
+    (void)a;
+    if (s_t18) {
+        int h = t18g_param_rd(0x05, 1), m = t18g_param_rd(0x11, 1);
+        ESP_LOGI(TAG, "Half care (dev): hunger %d -> %d, mood %d -> %d", h, h / 2, m, m / 2);
+        t18g_param_wr(0x05, (uint32_t)(h / 2), 1); t18g_param_wr(0x11, (uint32_t)(m / 2), 1);
+        return;
+    }
+    const CareInfo *c = care_find(s_emu);
+    if (!c) return;
+    uint8_t *h = care_p(s_emu, c->hun), *p = care_p(s_emu, c->hap);
+    ESP_LOGI(TAG, "Half care (dev): hunger %d -> %d, happiness %d -> %d", *h, *h / 2, *p, *p / 2);
+    *h /= 2; *p /= 2;
+}
+static void full_care_job(void *a) { (void)a; const CareInfo *c = care_find(s_emu); if (c) full_care(c); }
+static void pet_tools_menu(void)
 {
     int sel = 0;
     bool done = false;
     while (1) {
         char gp[24], v[12];
-        const uint8_t *pp = care_p(s_emu, c->pts);
-        snprintf(v, sizeof v, "%lu", (unsigned long)(pp[0] | pp[1] << 8 | pp[2] << 16 | (uint32_t)pp[3] << 24));
+        PetNow pn;
+        if (!pet_now(&pn)) return;                 /* (Meets / On: the pet left, or still an egg) */
+        snprintf(v, sizeof v, "%lu", (unsigned long)pn.pts);
         list_item(gp, sizeof gp, IC_COIN " EZGOTCHI", v);
         const char *fc = done ? IC_HEART " EZCARE: DONE" : IC_HEART " EZCARE";
 #if TL_RAMDUMP == 3
@@ -5793,15 +8296,14 @@ static void pet_tools_menu(const CareInfo *c)
 #endif
         if (r < 0) return;
         sel = r;
-        if (r == 0) { points_edit(c); done = false; }
-        else if (r == 1) { full_care(c); done = true; }
-#if TL_RAMDUMP == 3
-        else {
-            uint8_t *h = care_p(s_emu, c->hun), *p = care_p(s_emu, c->hap);
-            ESP_LOGI(TAG, "Half care (dev): hunger %d -> %d, happiness %d -> %d", *h, *h / 2, *p, *p / 2);
-            *h /= 2; *p /= 2;
+        if (r == 0) {
+            uint32_t nv = points_edit(pn.pts, pn.ptsmax);
+            if (nv != pn.pts) emu_call(pts_job, &nv);
             done = false;
         }
+        else if (r == 1) { emu_call(s_t18 ? full_care_t18 : full_care_job, NULL); done = true; }
+#if TL_RAMDUMP == 3
+        else { emu_call(half_care_job, NULL); done = false; }
 #endif
     }
 }
@@ -5818,6 +8320,18 @@ static void shot_grab(void)                        /* call while nothing is pres
     s_shot_ok = s_shot && s_shown && !s_lcd_off_shown;
     if (!s_shot_ok) return;
     memcpy(s_shot, s_shown, GRAM_W * GRAM_H * sizeof(uint16_t));
+    if (s_cls && s_skin_scr128)                    /* classic screen picture: put the picture back in (128x128) */
+        for (int i = 0; i < GRAM_W * GRAM_H; i++) {
+            uint16_t *q = &s_shot[0][0] + i;
+            uint16_t k = *q;
+            if (k == CLS_KEY_BG) *q = s_skin_scr128[i];
+            else if (k == CLS_KEY_GH) *q = blend565(cls_ink(), s_skin_scr128[i], 4);
+            else if (k == CLS_KEY_ION || k == CLS_KEY_IOFF) {   /* icon cell: the 16x16 icon mask */
+                const int x = i % GRAM_W, y = i / GRAM_W, ic = ((x - 8) / 32) + (y >= 64 ? 4 : 0);
+                const bool px = (cls_icon_art()[ic][y - (y >= 64 ? 104 : 8)] & (0x8000 >> ((x - 8) % 32))) != 0;
+                *q = !px ? s_skin_scr128[i] : k == CLS_KEY_ION ? cls_ink() : blend565(cls_ink(), s_skin_scr128[i], 4);
+            }
+        }
     s_shot_bgr = s_emu && (s_emu->lcd.madctl & 0x08) != 0;   /* T18: plain RGB565 */
     s_shot_inv = s_emu && s_emu->lcd.inverted;
 }
@@ -5866,6 +8380,15 @@ static bool shot_save(char *name, size_t n)
     return ok;
 }
 
+static void dev_skin_job(void *a)                  /* (developer builds) SKIN ON/OFF in a classic game */
+{
+    (void)a;
+    cls_set_skin(NULL, NULL, NULL);
+    cls_set_keyed(false);                         /* (skin_classic_load sets it again when a skin is used) */
+    skin_classic_load(s_game_file);
+    cls_skin_icons_off(s_dev_icons_off);
+    cls_force_picture();
+}
 static void quick_menu(void)
 {
     pm_hold(s_pm_ui, true);
@@ -5875,7 +8398,8 @@ static void quick_menu(void)
     if (s_lcd_off_shown) { low_power(false); s_lcd_off_shown = false; panel_wake_now(); bsp_display_brightness_set(s_brightness); }
     s_vlcd_direct = true;
     int sel = 0;
-    bool restart_armed = false, export_armed = false;
+    bool restart_armed = false, export_armed = false, child_armed = false;
+    (void)child_armed;                            /* (MAKE CHILD: developer builds only) */
     while (1) {
         char b[24], so[24], sc[24], ex[24], gp[24], v[12];
         (void)v;
@@ -5884,29 +8408,46 @@ static void quick_menu(void)
         list_item(so, sizeof so, IC_SOUND " SOUND", v);
         list_item(sc, sizeof sc, IC_SCREEN " SCREEN", ">");
         list_item(ex, sizeof ex, IC_EXTRAS " EXTRAS", ">");
-        const CareInfo *care = care_find(s_emu);
+        const bool care = pet_known();
         if (care) list_item(gp, sizeof gp, IC_TOOLS " EZTOOLS", ">");
         char dl[24]; list_item(dl, sizeof dl, IC_DLC " DLC", ">");
         const char *rs = restart_armed ? IC_RESTART " RESTART: B AGAIN" : IC_RESTART " RESTART ROM";
         const char *xp = export_armed ? IC_EXPORT " EXPORT: B AGAIN" : IC_EXPORT " EXPORT SAVE";
         /* item list built per pass: ids, so optional items (points, test items) can come and go */
-        enum { Q_BRIGHT, Q_SOUND, Q_SCREEN, Q_EXTRAS, Q_POINTS, Q_DLC, Q_SHOT, Q_HEART, Q_SNAP5, Q_SNAP10, Q_QUIT, Q_RESTART, Q_EXPORT };
-        const char *items[13]; int ids[13], n = 0;
+        enum { Q_BRIGHT, Q_SOUND, Q_AUDIO, Q_PALETTE, Q_PALCUST, Q_SCREEN, Q_EXTRAS, Q_POINTS, Q_DLC, Q_SHOT, Q_HEART, Q_SNAP5, Q_SNAP10, Q_SKICONS, Q_SKIN, Q_DMCHILD, Q_QUIT, Q_RESTART, Q_EXPORT };
+        const char *items[22]; int ids[22], n = 0;
         items[n] = b;  ids[n++] = Q_BRIGHT;
         items[n] = so; ids[n++] = Q_SOUND;
+        char au[24]; list_item(au, sizeof au, IC_AUDIO " AUDIO", AUDIO_NAME[s_audio_mode < CL_AUDIO_COUNT ? s_audio_mode : 0]);
+        items[n] = au; ids[n++] = Q_AUDIO;
+        char pl[24];
+        if (s_cls) { list_item(pl, sizeof pl, IC_PALETTE " PALETTE", cpal_name(s_cpal_sel)); items[n] = pl; ids[n++] = Q_PALETTE; }
+        char pc[24];
+        if (s_cls && s_cpal_sel == CPAL_CUSTOM) { list_item(pc, sizeof pc, IC_PALETTE " CUSTOM COLOURS", ">"); items[n] = pc; ids[n++] = Q_PALCUST; }
         items[n] = sc; ids[n++] = Q_SCREEN;
         items[n] = ex; ids[n++] = Q_EXTRAS;
         if (care) { items[n] = gp; ids[n++] = Q_POINTS; }
-        if (dlc_device(s_emu)) { items[n] = dl; ids[n++] = Q_DLC; }
+        if (s_cls ? cls_has_figures() : s_t18 ? dlc_game_dir() != NULL : dlc_device(s_emu) != NULL) { items[n] = dl; ids[n++] = Q_DLC; }
         items[n] = IC_CAMERA " SCREENSHOT IN 3S"; ids[n++] = Q_SHOT;
 #if TL_RAMDUMP == 3
         items[n] = "SNAPSHOT IN 5S";  ids[n++] = Q_SNAP5;
         items[n] = "SNAPSHOT IN 10S"; ids[n++] = Q_SNAP10;
 #endif
+#if TL_DEVLOG || TL_RAMDUMP == 3
+        char si[24];                                  /* developer builds: compare a skin's icons with our built-in ones */
+        if (s_cls && cls_skin_icons_have()) { list_item(si, sizeof si, "SKIN ICONS", s_dev_icons_off ? "OFF" : "ON"); items[n] = si; ids[n++] = Q_SKICONS; }
+        char sk[24];
+        if (s_cls) {
+            list_item(sk, sizeof sk, "SKIN", s_dev_noskin ? "OFF" : "ON"); items[n] = sk; ids[n++] = Q_SKIN;
+        }
+        if (s_cls && s_cls_info && s_cls_info->kind == CLS_DIGI) {
+            items[n] = child_armed ? "MAKE CHILD: B AGAIN" : "MAKE CHILD (TEST)"; ids[n++] = Q_DMCHILD;
+        }
+#endif
         s_list_sep = n;                               /* line above SAVE & QUIT / RESTART ROM / EXPORT SAVE, which stay last */
         items[n] = IC_QUIT " SAVE & QUIT"; ids[n++] = Q_QUIT;
         items[n] = rs; ids[n++] = Q_RESTART;
-        if (!s_t18) { items[n] = xp; ids[n++] = Q_EXPORT; }   /* (T18: export later) */
+        if (!s_t18 && !s_cls) { items[n] = xp; ids[n++] = Q_EXPORT; }   /* (T18: export later; classics: the ROM is never written) */
         if (sel >= n) sel = 0;
         int r = run_list(IC_QUICK " QUICK MENU", items, n, sel);
         s_list_sep = -1;
@@ -5918,23 +8459,40 @@ static void quick_menu(void)
 #endif
         if (id == Q_BRIGHT) brightness_edit();
         else if (id == Q_SOUND) sound_edit();
+        else if (id == Q_AUDIO) audio_pick();
+        else if (id == Q_PALETTE) palette_pick();
+        else if (id == Q_PALCUST) palette_custom();
         else if (id == Q_SCREEN) screen_menu(true);
         else if (id == Q_EXTRAS) extras_menu(true);
-        else if (id == Q_POINTS) pet_tools_menu(care);
-        else if (id == Q_DLC) dlc_menu();
+        else if (id == Q_POINTS) pet_tools_menu();
+        else if (id == Q_DLC) { if (s_cls) figures_menu(); else dlc_menu(); }
+        else if (id == Q_SKIN) {                      /* reload the skin (or none): emulator paused between steps */
+            s_dev_noskin = !s_dev_noskin;
+            emu_call(dev_skin_job, NULL);
+            skin_shell_prepare(s_game_file);
+            shell_load(s_game_file);
+        }
+#if TL_DEVLOG || TL_RAMDUMP == 3
+        else if (id == Q_DMCHILD) {
+            if (!child_armed) { child_armed = true; continue; }
+            cls_dm_child_dev();
+            break;
+        }
+#endif
+        else if (id == Q_SKICONS) { s_dev_icons_off = !s_dev_icons_off; cls_skin_icons_off(s_dev_icons_off); s_skin_hi_dirty = true; }
         else if (id == Q_SHOT) { s_shot_show = 0; s_shot_at = esp_timer_get_time() + 3000000; break; }   /* back to the game, count down */
         else if (id == Q_QUIT) { s_quit_req = true; break; }   /* game_loop leaves the game: saves, back to the ROM list */
         else if (id == Q_RESTART) {
             export_armed = false;
             if (!restart_armed) { restart_armed = true; continue; }   /* ask once more */
-            if (s_t18) t18_restart(); else game_restart();
+            if (s_cls) cls_restart(); else if (s_t18) t18_restart(); else game_restart();
             break;
         } else if (id == Q_EXPORT) {
             restart_armed = false;
             if (!export_armed) { export_armed = true; continue; }
             s_export_req = true; break;                  /* game_loop leaves the game: save, then export */
         }
-        restart_armed = false; export_armed = false;
+        restart_armed = false; export_armed = false; child_armed = false;
     }
     s_vlcd_direct = false;
     panel_fill_black(0, 0, SCR_W, SCR_H);             /* the game screen again, all of it */
@@ -5949,24 +8507,43 @@ static void quick_menu(void)
 }
 
 /* SCREEN sub-menu: saturation, LCD shader, display mode, orientation. */
+/* MENU COLOUR (2026-12-06): B puts a theme on at once (the list redraws in it), C leaves; saved when changed. */
+static void theme_pick(void)
+{
+    const int start = s_theme;
+    int sel = s_theme;
+    while (1) {
+        static char rows[THEME_N][24];
+        const char *it[THEME_N];
+        for (int i = 0; i < THEME_N; i++) { snprintf(rows[i], sizeof rows[i], "%s%s", i == s_theme ? "*" : " ", THEMES[i].n); it[i] = rows[i]; }
+        int r = run_list(IC_THEME " THEME", it, THEME_N, sel);
+        if (r < 0) break;
+        sel = r; s_theme = r; theme_apply();
+    }
+    if (s_theme != start) {                       /* saved by name (see settings_load) */
+        nvs_handle_t nvs;
+        if (nvs_open("settings", NVS_READWRITE, &nvs) == ESP_OK) { nvs_set_str(nvs, "themename", THEMES[s_theme].n); nvs_commit(nvs); nvs_close(nvs); }
+    }
+}
+
 static void screen_menu(bool in_game)
 {
     /* SIZE and DISPLAY only matter in a game: quick menu only (owner 2026-11-22) */
     int sel = 0;
     while (1) {
-        char sa[24], lk[24], ld[24], fl[24], sz[24], mb[24], lo[24], v[12];
-        static const char *const SZ[4] = { "PERFECT", "", "LARGE", "FULL" };   /* 3x, -, 3.5x, 3.75x */
-        list_item(sz, sizeof sz, IC_SIZE " SIZE", SZ[s_size_q - 12]);
+        char sa[24], lk[24], ld[24], fl[24], sz[24], mb[24], lo[24], th[24], v[12];
+        list_item(sz, sizeof sz, IC_SIZE " SIZE", SIZE_NAME[size_index()]);
         snprintf(v, sizeof v, "%d%%", s_colour); list_item(sa, sizeof sa, IC_SATUR " SATURATION", v);
         list_item(lk, sizeof lk, IC_GRID " LCD SHADER", s_lcd_look ? "ON" : "OFF");
         list_item(ld, sizeof ld, IC_ROWS " DISPLAY", DRAW_MODE_NAME[s_draw_mode]);
-        list_item(fl, sizeof fl, IC_ORIENT " BUTTONS", s_flip ? "BOTTOM" : "TOP");
+        list_item(fl, sizeof fl, IC_ORIENT " BUTTONS", ORIENT_NAME[s_flip]);
         static const char *const MB[6] = { "PLAIN", "LIGHT", "DARK", "LINED", "MID", "LINE" };
         list_item(mb, sizeof mb, IC_MENUBAR " MENU BAR", MB[s_menu_bar]);
         static const char *const LO[2] = { "ROLL", "SPIN" };
         list_item(lo, sizeof lo, IC_LOADING " LOADING", LO[s_loader]);
-        enum { S_SIZE, S_SAT, S_LCD, S_DISP, S_BTN, S_BAR, S_LOAD };
-        const char *items[7]; int ids[7], n = 0;
+        list_item(th, sizeof th, IC_THEME " THEME", THEMES[s_theme].n);   /* ("MENU COLOUR" + a long name did not fit 19 characters) */
+        enum { S_SIZE, S_SAT, S_LCD, S_DISP, S_BTN, S_BAR, S_LOAD, S_THEME };
+        const char *items[9]; int ids[9], n = 0;
         if (in_game) { items[n] = sz; ids[n++] = S_SIZE; }
         items[n] = sa; ids[n++] = S_SAT;
         items[n] = lk; ids[n++] = S_LCD;
@@ -5974,6 +8551,7 @@ static void screen_menu(bool in_game)
         items[n] = fl; ids[n++] = S_BTN;
         items[n] = mb; ids[n++] = S_BAR;
         items[n] = lo; ids[n++] = S_LOAD;
+        items[n] = th; ids[n++] = S_THEME;
         int r = run_list(IC_SCREEN " SCREEN", items, n, sel);
         if (r < 0) return;
         sel = r;
@@ -5984,6 +8562,9 @@ static void screen_menu(bool in_game)
         case S_DISP: display_pick(); break;
         case S_BTN:  flip_toggle(); break;
         case S_LOAD: loader_pick(); break;
+        case S_THEME: theme_pick(); break;
+#if CONFIG_TAMANEST_BOARD_LCD154 && TL_DEVLOG
+#endif
         default: {   /* DARK -> LIGHT -> LINED -> MID -> LINE -> PLAIN -> DARK */
             static const int NEXT[6] = { 2, 3, 1, 4, 5, 0 };
             s_menu_bar = NEXT[s_menu_bar]; save_flag("menubar", s_menu_bar);
@@ -5998,25 +8579,29 @@ static void extras_menu(bool in_game)
     while (1) {
         char gc[24], sh[24], bt[24], gs[24], sb[24], fm[24], v[12];
         list_item(sb, sizeof sb, IC_HEART " STATUS BARS", s_bars_on ? "ON" : "OFF");
-        list_item(gc, sizeof gc, IC_CLOCK " BORDER CLOCK", s_game_clock ? "ON" : "OFF");
-        list_item(sh, sizeof sh, IC_SHELL " SHELL", s_shell_on ? "ON" : "OFF");
-        list_item(bt, sizeof bt, IC_BATT " BATTERY", s_battery_on ? "ON" : "OFF");
+        list_item(gc, sizeof gc, IC_CLOCK " BORDER CLOCK", clock_shown() ? "ON" : "OFF");   /* (own setting while a shell picture is used) */
+        list_item(sh, sizeof sh, IC_SHELL " SHELL", shell_name(s_shell_sel));
+        list_item(bt, sizeof bt, IC_BATT " BATTERY", in_game ? (battery_shown() ? "ON" : "OFF") : s_battery_on ? "ON" : "OFF");
         if (s_time_warp >= GAME_SPEED_MAX) snprintf(v, sizeof v, "MAX"); else snprintf(v, sizeof v, "X%d", s_time_warp);
         list_item(gs, sizeof gs, IC_SPEED " GAME SPEED", v);
-        list_item(fm, sizeof fm, IC_FAST " FAST MENUS", s_fast_menus ? "ON" : "OFF");
+        if (s_cls) {                                  /* (classic toys: the same slot holds SCREEN OFF) */
+            if (s_cls_off_min) snprintf(v, sizeof v, "%d MIN", s_cls_off_min); else snprintf(v, sizeof v, "NEVER");
+            list_item(fm, sizeof fm, IC_LATER " SCREEN OFF", v);
+        } else list_item(fm, sizeof fm, IC_FAST " FAST MENUS", s_fast_menus ? "ON" : "OFF");
         /* BORDER CLOCK and GAME SPEED only in the quick menu (they only matter in a game; owner 2026-11-22);
          * FAST MENUS only in a Meets / On game (2026-12-02) */
         const char *const items_game[] = { sb, gc, sh, bt, gs, fm };
         const char *const items_menu[] = { sb, sh, bt };
-        int r = run_list(IC_EXTRAS " EXTRAS", in_game ? items_game : items_menu, in_game ? (s_t18 ? 6 : 5) : 3, sel);
+        int r = run_list(IC_EXTRAS " EXTRAS", in_game ? items_game : items_menu, in_game ? (s_t18 || s_cls ? 6 : 5) : 3, sel);
         if (r < 0) return;
         sel = r;
         if (!in_game && r >= 1) r++;                  /* same numbering as the game list */
         if (r == 0) bars_toggle();
         else if (r == 1) game_clock_toggle();
-        else if (r == 2) shell_toggle();
+        else if (r == 2) shell_pick();
         else if (r == 3) battery_toggle();
         else if (r == 4) s_time_warp = s_time_warp >= GAME_SPEED_MAX ? 1 : s_time_warp >= 8 ? GAME_SPEED_MAX : s_time_warp * 2;   /* x1 x2 x4 x8 MAX: also ages the pet */
+        else if (s_cls) cls_off_step();
         else fast_menus_toggle();
     }
 }
@@ -6233,6 +8818,30 @@ static void update_refused(void)
     update_screen(B, 3, "C:BACK");
     while (!(keys_poll() & 4)) vTaskDelay(pdMS_TO_TICKS(10));
 }
+/* BIGGER APP SLOTS (2026-12-07): 3 MB each since 1.4.0 (was 2 MB) - more room for new cores. An online update cannot
+ * change the flash layout, so devices updated online keep the 2 MB slots until they are reinstalled once over USB
+ * from the website (settings in NVS and saves on the SD card are kept). They are told once per version at start-up,
+ * and an update that no longer fits is refused with the same advice. */
+#define APP_SLOT_NEW 0x300000
+static const char *const SLOT_MSG[6] = { "THIS UPDATE NEEDS A", "ONE-TIME REINSTALL FROM", "WAVIEGOTCHI.GITHUB.IO/",
+                                         "TAMANEST (SETTINGS AND", "SAVES ARE KEPT).", "TAMANEST WAS NOT CHANGED." };
+static void old_layout_check(void)
+{
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    if (!run || run->size >= APP_SLOT_NEW) return;
+    const char *ver = esp_app_get_description()->version;
+    int key = (int)(rs_fnv((const uint8_t *)ver, strlen(ver)) & 0x7fffffff), seen = 0;
+    nvs_handle_t h;
+    if (nvs_open("settings", NVS_READONLY, &h) == ESP_OK) { nvs_get_i32(h, "layoutmsg", (int32_t *)&seen); nvs_close(h); }
+    ESP_LOGW(TAG, "Old flash layout: app slot %lu bytes (new installs have %u) - reinstall from the website once",
+             (unsigned long)run->size, APP_SLOT_NEW);
+    if (seen == key) return;
+    static const char *const L[6] = { "TAMANEST NEEDS MORE ROOM", "FOR FUTURE UPDATES.", "PLEASE REINSTALL IT ONCE",
+                                      "FROM WAVIEGOTCHI.GITHUB.IO", "/TAMANEST. SETTINGS AND", "SAVES ARE KEPT." };
+    update_screen(L, 6, "B:OK");
+    while (!(keys_poll() & 6)) vTaskDelay(pdMS_TO_TICKS(10));
+    save_flag("layoutmsg", key);
+}
 static void update_install(const char *now, const char *file)
 {
     if (!update_battery_ok()) return;
@@ -6247,6 +8856,13 @@ static void update_install(const char *now, const char *file)
         return;
     }
     const esp_partition_t *dst = esp_ota_get_next_update_partition(NULL);
+    if (dst && (uint32_t)img > dst->size) {         /* bigger than this device's app slot (old 2 MB layout) */
+        fclose(f);
+        ESP_LOGW(TAG, "Update refused: %ld bytes do not fit the %lu-byte app slot (old flash layout)", img, (unsigned long)dst->size);
+        update_screen(SLOT_MSG, 6, "C:BACK");
+        while (!(keys_poll() & 4)) vTaskDelay(pdMS_TO_TICKS(10));
+        return;
+    }
     esp_ota_handle_t h = 0;
     esp_err_t err = dst ? esp_ota_begin(dst, OTA_WITH_SEQUENTIAL_WRITES, &h) : ESP_FAIL;
     uint8_t *buf = heap_caps_malloc(4096, MALLOC_CAP_INTERNAL);
@@ -6486,11 +9102,12 @@ static void touch_enable(bool on)
     if (!on) gpio_set_level(BSP_LCD_TOUCH_RST, 0);
     ESP_LOGI(TAG, "Touch %s%s", on ? "on" : "off", s_touch ? "" : " (no input device)");
 }
-static bool touch_point(int *vx, int *vy)          /* pressed? and where, in virtual LCD pixels */
+static bool touch_panel(int *px, int *py)          /* pressed? and where, in panel pixels (as the picture is turned) */
 {
 #if CONFIG_TAMANEST_BOARD_LCD154
-    (void)vx; (void)vy;                            /* 1.54-inch board: keys only (the keyboard's keys are smaller than a */
-    return false;                                  /* fingertip there; phone setup is the easy way) - owner 2026-12-04 */
+    if (!s_touch_game) { (void)px; (void)py; return false; }   /* 1.54-inch board: keys only (the keyboard's keys are
+                                                    * smaller than a fingertip there; phone setup is the easy way) - owner
+                                                    * 2026-12-04; Yasashii's big buttons can be tapped */
 #endif
     if (!s_touch) return false;
     lv_point_t p;
@@ -6500,9 +9117,19 @@ static bool touch_point(int *vx, int *vy)          /* pressed? and where, in vir
     bsp_display_unlock();
     if (!down) return false;
     int x = p.x, y = p.y;
-    if (s_flip) { x = SCR_W - 1 - x; y = SCR_H - 1 - y; }
-    *vx = x / 3; *vy = y / 3;
+    int tx = x, ty = y;                            /* the touch chip reports positions with the buttons on top */
+    if (s_flip == OR_BOTTOM) { x = SCR_W - 1 - tx; y = SCR_H - 1 - ty; }
+    else if (s_flip == OR_LEFT) { x = ty; y = SCR_W - 1 - tx; }        /* device turned a quarter left */
+    else if (s_flip == OR_RIGHT) { x = SCR_H - 1 - ty; y = tx; }       /* device turned a quarter right */
+    *px = x; *py = y;
     s_ui_poke = esp_timer_get_time();
+    return true;
+}
+static bool touch_point(int *vx, int *vy)          /* pressed? and where, in virtual LCD pixels */
+{
+    int x, y;
+    if (!touch_panel(&x, &y)) return false;
+    *vx = x / 3; *vy = y / 3;
     return true;
 }
 
@@ -6940,7 +9567,7 @@ static void update_menu(void)
     net_ui_begin();
     int sel = 0;
     while (1) {
-        char file[48], it0[24], it1[48], it2[24], v[20];
+        char file[48], it0[24], it1[48], it2[24], it3[24], v[20];
         bool have = update_file_version(file, sizeof file);
         snprintf(v, sizeof v, "%s", now);
         list_item(it0, sizeof it0, IC_UPDATE " CHECK ONLINE", "");
@@ -6955,14 +9582,20 @@ static void update_menu(void)
         }
         snprintf(v, sizeof v, "%.9s", have ? file : "NONE");
         list_item(it2, sizeof it2, IC_EXPORT " SD CARD", v);
-        const char *const items[3] = { it0, it1, it2 };
+#if CONFIG_TAMANEST_BOARD_LCD154
+        list_item(it3, sizeof it3, IC_ABOUT " BOARD", "LCD 1.54");   /* (which board this TamaNest is for - 2026-12-05) */
+#else
+        list_item(it3, sizeof it3, IC_ABOUT " BOARD", "AMOLED 2.16");
+#endif
+        const char *const items[4] = { it0, it1, it2, it3 };
         char vv[24];
         snprintf(vv, sizeof vv, "VERSION %.12s", now);
         s_title_right = vv;
-        int r = run_list(IC_UPDATE " UPDATE", items, 3, sel);
+        int r = run_list(IC_UPDATE " UPDATE", items, 4, sel);
         s_title_right = NULL;
         if (r < 0) break;
         sel = r;
+        if (r == 3) continue;                      /* (BOARD: information only) */
         if (r == 0) update_online(now);
         else if (r == 1) wifi_setup();
         else {
@@ -7276,15 +9909,23 @@ static void datetime_menu(void)
  * must stay in every version, and a modified version must say so here. */
 static void about_screen(void)
 {
-    /* three pages (owner 2026-11-23): 1 free + link, 2 QR code of the link, 3 credits. A or C go to the next page;
-     * C on the last page leaves, so nothing is skipped; B goes back a page. */
+    /* four pages (owner 2026-11-23, page 4 2026-12-06): 1 free + link, 2 QR code of the link, 3 credits, 4 thanks to
+     * Rurounik (the owner's promise; main work only). A or C go to the next page; C on the last page leaves, so nothing
+     * is skipped; B goes back a page. */
     char title[32];
     snprintf(title, sizeof title, IC_ABOUT " TAMANEST %.10s", esp_app_get_description()->version);
     static const char *const P1[] = { "TAMANEST BY WAVIEGOTCHI", "FREE SOFTWARE  -  GPL-3.0", "", "GET IT AND ITS SOURCE AT",
                                       "GITHUB.COM/WAVIEGOTCHI/", "TAMANEST", "",
                                       "NEVER PAY FOR TAMANEST,", "YOU CAN GET IT FREE THERE." };
     static const char *const P3[] = { "EMULATOR BASED ON", "TAMAEMU BY MARAGOTCHI", "AND PARAMIX STUDIO", "BY MAMEISE",
-                                      "THANKS TO RUROUNIK", "FONTS: PRESS START 2P,", "SILKSCREEN (OFL)", "NOT AFFILIATED WITH BANDAI" };
+                                      "", "FONTS: PRESS START 2P,", "SILKSCREEN (OFL)", "",
+                                      "NOT AFFILIATED WITH BANDAI" };
+    static const char *const P4[] = { "CLASSIC TOYS BASED ON", "BRICKEMUPY BY AZYA52", "",
+                                      "CONNECTION V3, TAMA-GO", "AND FRIENDS: EMULATORS", "AND ICONS BY MAMEISE,",
+                                      "TAMA-GO AND FRIENDS", "EMULATOR BASED ON", "TAMAGO BY ASTERICK" };
+    static const char *const P5[] = { "SPECIAL THANKS TO", "RUROUNIK", "", "FOR THE CLASSIC TOYS,", "THE MYMEETS BLUETOOTH",
+                                      "DESIGN, THE LCD 1.54", "PORT AND MANY MEETS/ON", "SPEED-UP IDEAS" };
+    enum { NPG = 5 };
     int pg = 0;
     while (1) {
         vlcd_clear(0);
@@ -7299,21 +9940,24 @@ static void about_screen(void)
             vlcd_text_small_center(y0 + w + 9, "SCAN FOR THE DOWNLOAD", 2);
             vlcd_text_small_center(y0 + w + 18, "AND THE SOURCE CODE", 2);
         } else {
-            const char *const *L = pg == 0 ? P1 : P3;
-            int n = pg == 0 ? (int)(sizeof P1 / sizeof P1[0]) : (int)(sizeof P3 / sizeof P3[0]);
+            const char *const *const PAGES[] = { P1, NULL, P3, P4, P5 };
+            const int NL[] = { (int)(sizeof P1 / sizeof P1[0]), 0, (int)(sizeof P3 / sizeof P3[0]),
+                               (int)(sizeof P4 / sizeof P4[0]), (int)(sizeof P5 / sizeof P5[0]) };
+            const char *const *L = PAGES[pg];
+            int n = NL[pg];
             int sp = n > 8 ? 8 : 9;                    /* 9 lines (page 1 with the author) sit 8 px apart */
             int h = 10 + n * sp, y0 = 38 + (90 - h) / 2;
             vlcd_rect(6, y0, VL - 12, h, 1);
             for (int i = 0; i < n; i++) vlcd_text_small_center(y0 + 5 + i * sp, L[i], 2);
         }
-        for (int d = 0; d < 3; d++) {                  /* page dots: which page, how many */
-            int x = VL / 2 - 13 + d * 10;
+        for (int d = 0; d < NPG; d++) {                /* page dots: which page, how many */
+            int x = VL / 2 - (NPG * 10 - 4) / 2 + d * 10;
             if (d == pg) vlcd_rect(x, 127, 6, 6, 2);
             else { vlcd_frame(x, 127, 6, 6, 1); }
         }
-        char pn[16]; snprintf(pn, sizeof pn, "PAGE %d/3", pg + 1);
+        char pn[16]; snprintf(pn, sizeof pn, "PAGE %d/%d", pg + 1, NPG);
         vlcd_text_small(VL - 6 - vlcd_text_small(0, 0, pn, 1, true), 127, pn, 1, false);
-        if (pg < 2) vlcd_text_center(138, "A,C:NEXT PAGE", 1);
+        if (pg < NPG - 1) vlcd_text_center(138, "A,C:NEXT PAGE", 1);
         else {                                         /* "A:PAGE 1  C:DONE": the font's 1 has a wide blank left, so it
                                                         * is drawn 3 px closer to look like a single space (owner) */
             const int x = (VL - 16 * 8) / 2;
@@ -7324,8 +9968,8 @@ static void about_screen(void)
         vlcd_present();
         uint8_t k = 0;
         while (!(k = keys_poll())) vTaskDelay(pdMS_TO_TICKS(10));
-        if (k & 4) { if (pg == 2) return; pg++; }
-        else if (k & 1) pg = (pg + 1) % 3;
+        if (k & 4) { if (pg == NPG - 1) return; pg++; }
+        else if (k & 1) pg = (pg + 1) % NPG;
         else if (k & 2) { if (pg > 0) pg--; }
     }
 }
@@ -7342,7 +9986,7 @@ static int rs_rom_need(const char *file)
     uint8_t emp[16]; size_t l = 16; nvs_handle_t nvs; bool have = false;
     if (nvs_open("romstore", NVS_READONLY, &nvs) == ESP_OK) { have = nvs_get_blob(nvs, key, emp, &l) == ESP_OK && l == 16; nvs_close(nvs); }
     if (!have) {                                   /* read the file once: which 64 KB blocks are empty */
-        char path[160]; snprintf(path, sizeof path, "/sdcard/roms/%s", file);
+        char path[160]; rom_path(path, sizeof path, file);
         FILE *f = fopen(path, "rb");
         uint8_t *buf = heap_caps_malloc(RS_BLK, MALLOC_CAP_SPIRAM);
         if (!f || !buf) { if (f) fclose(f); free(buf); return -1; }
@@ -7434,10 +10078,11 @@ static void settings_menu(void)
         list_item(dt, sizeof dt, IC_CLOCK " DATE/TIME", ">");
         static const char *const RO[3] = { "OLDEST", "NEWEST", "A-Z" };
         list_item(ro, sizeof ro, IC_ORDER " ROM ORDER", RO[s_rom_order]);
-        char fl[24];
+        char fl[24], rf[24];
         list_item(fl, sizeof fl, IC_FAST " FAST LOAD", ">");
-        const char *const items[] = { b, so, sc, dt, ro, fl, IC_UPDATE " UPDATE" };
-        int r = run_list("\x01 SETTINGS", items, 7, sel);
+        list_item(rf, sizeof rf, IC_FOLDER " ROM FOLDERS", s_rom_sort == 1 ? "AUTO" : "OFF");
+        const char *const items[] = { b, so, sc, dt, ro, rf, fl, IC_UPDATE " UPDATE" };
+        int r = run_list("\x01 SETTINGS", items, 8, sel);
         if (r < 0) return;
         sel = r;
         if (r == 0) brightness_edit();               /* level editor: A lower, B higher */
@@ -7445,7 +10090,8 @@ static void settings_menu(void)
         else if (r == 2) screen_menu(false);
         else if (r == 3) datetime_menu();
         else if (r == 4) rom_order_step();
-        else if (r == 5) { if (!s_rom_count) scan_roms(); fast_load_menu(); }
+        else if (r == 5) rom_sort_toggle();
+        else if (r == 6) { if (!s_rom_count) scan_roms(); fast_load_menu(); }
         else update_menu();
     }
 }
@@ -7466,7 +10112,17 @@ static void ui_task(void *arg)
         }
         ESP_LOGI(TAG, "TamaNest %s (app slot %s)", esp_app_get_description()->version, run ? run->label : "?");
     }
-#if TL_AUTOTEST
+    old_layout_check();
+#if TL_AUTOTEST == 2
+    for (int round = 0; round < 3; round++) {   /* (2026-12-06) P's catch game replays from the owner's 15 s saves */
+        static char lp[64]; snprintf(lp, sizeof lp, "/sdcard/saves/ps_en_auto_%d.sav", round);
+        ESP_LOGW(TAG, "REPLAY %d: %s", round, lp);
+        s_load_alt = lp; s_autotest = true;
+        if (game_start("ps_en.bin")) game_loop();
+        s_autotest = false; s_load_alt = NULL;
+        ESP_LOGW(TAG, "REPLAY %d done", round);
+    }
+#elif TL_AUTOTEST
     for (int round = 0; round < 2; round++) {
         s_autotest_noscreen = round == 1;
         ESP_LOGW(TAG, "AUTOTEST round %d: %s", round + 1, s_autotest_noscreen ? "NO screen updates" : "normal screen");
@@ -7497,21 +10153,22 @@ static void ui_task(void *arg)
          * launcher's VINTAGE TMGC, DIGIMON...) can be added here later. */
         static bool off_armed;
         /* system actions under a line (owner 2026-11-22): USB DRIVE (moved from SETTINGS) and POWER OFF */
-        static char sub[3][24];                        /* items that open a list: ">" at the right edge */
+        static char sub[4][24];                        /* items that open a list: ">" at the right edge */
         list_item(sub[0], sizeof sub[0], "\x02 COLOUR TMGC", ">");
-        list_item(sub[1], sizeof sub[1], "\x01 SETTINGS", ">");
-        list_item(sub[2], sizeof sub[2], IC_XFER " FILE TRANSFER", ">");
-        const char *const cats[] = { sub[0], sub[1], sub[2],
+        list_item(sub[1], sizeof sub[1], IC_CLASSIC " CLASSIC TMGC", ">");   /* (2026-12-06) */
+        list_item(sub[2], sizeof sub[2], "\x01 SETTINGS", ">");
+        list_item(sub[3], sizeof sub[3], IC_XFER " FILE TRANSFER", ">");
+        const char *const cats[] = { sub[0], sub[1], sub[2], sub[3],
                                      off_armed ? IC_POWER " OFF: B AGAIN" : IC_POWER " POWER OFF", IC_ABOUT " ABOUT & CREDITS" };
-        s_list_sep = 2;
-        int r = run_list_refresh(IC_HOME " TAMANEST", cats, 5, &cat_sel, 1000);
+        s_list_sep = 3;
+        int r = run_list_refresh(IC_HOME " TAMANEST", cats, 6, &cat_sel, 1000);
         s_list_sep = -1;
-        if (r == -2) { if (cat_sel != 3) off_armed = false; continue; }
+        if (r == -2) { if (cat_sel != 4) off_armed = false; continue; }
         if (r < 0) { cat_sel = 0; off_armed = false; continue; }
         cat_sel = r;
-        if (r == 2) { off_armed = false; file_transfer_menu(); continue; }   /* USB DRIVE + WI-FI TRANSFER (owner 2026-11-24) */
-        if (r == 4) { off_armed = false; about_screen(); continue; }   /* ABOUT: home menu, last (owner 2026-11-23) */
-        if (r == 3) {                                  /* POWER OFF (owner 2026-11-22): like holding the PWR key */
+        if (r == 3) { off_armed = false; file_transfer_menu(); continue; }   /* USB DRIVE + WI-FI TRANSFER (owner 2026-11-24) */
+        if (r == 5) { off_armed = false; about_screen(); continue; }   /* ABOUT: home menu, last (owner 2026-11-23) */
+        if (r == 4) {                                  /* POWER OFF (owner 2026-11-22): like holding the PWR key */
             if (!off_armed) { off_armed = true; continue; }
             ESP_LOGI(TAG, "Power off from the menu");
             bsp_display_brightness_set(0);
@@ -7523,7 +10180,7 @@ static void ui_task(void *arg)
             continue;
         }
         off_armed = false;
-        if (cat_sel == 1) { settings_menu(); continue; }
+        if (cat_sel == 2) { settings_menu(); continue; }
 
         if (!s_sd_ok && !bsp_sdcard) {                /* a card put in while TamaNest runs: try again (2026-11-23) */
             s_sd_err = bsp_sdcard_mount();
@@ -7542,14 +10199,16 @@ static void ui_task(void *arg)
             while (!(keys_poll() & 4)) vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
+        if (cat_sel == 1) { classic_menu(); continue; }
         scan_roms();                                  /* read the SD card's ROM list when the list opens */
+        rom_sort_check();                             /* loose ROMs: sort into folders (asked once) */
         while (1) {
             /* Top list: a ROM, or a family row when 2+ ROMs share a base model (2026-11-22, owner: e.g. Plus Color
              * + Hexagontchi). The family row sits where its first member would be in the chosen order. */
-            const char *items[MAX_ROMS], *years[MAX_ROMS];
-            int kind[MAX_ROMS], n = 0;                 /* kind >= 0: ROM index; < 0: family -(base model + 1) */
+            static const char *items[MAX_ROMS], *years[MAX_ROMS];   /* (static: the ui task's stack is 8 KB) */
+            static int kind[MAX_ROMS]; int n = 0;      /* kind >= 0: ROM index; < 0: family -(base model + 1) */
             static EXT_RAM_BSS_ATTR char fam[MAX_ROMS][24];
-            bool used[MAX_ROMS] = { 0 };
+            static bool used[MAX_ROMS]; memset(used, 0, sizeof used);
             for (int i = 0; i < s_rom_count; i++) {
                 if (used[i]) continue;
                 RomModel b = rom_base(s_rom_file[i]);
@@ -7577,7 +10236,7 @@ static void ui_task(void *arg)
             char title[24]; snprintf(title, sizeof title, "\x02 %s", MODEL_INFO[b].name);
             int sub_sel = 0;
             while (1) {
-                const char *si[MAX_ROMS], *sy[MAX_ROMS]; int sk[MAX_ROMS], sn = 0;
+                static const char *si[MAX_ROMS], *sy[MAX_ROMS]; static int sk[MAX_ROMS]; int sn = 0;
                 for (int j = 0; j < s_rom_count; j++)
                     if (rom_base(s_rom_file[j]) == b) { si[sn] = s_rom_name[j]; sy[sn] = rom_year(s_rom_file[j]); sk[sn++] = j; }
                 if (sub_sel >= sn) sub_sel = 0;
@@ -7616,7 +10275,7 @@ static int s_bench_psram, s_bench_dump;
 static void bench_rom(int idx, int hle_mode)
 {
     char path[160];
-    snprintf(path, sizeof path, "/sdcard/roms/%s", s_rom_file[idx]);
+    rom_path(path, sizeof path, s_rom_file[idx]);
     rom_display_name(s_rom_file[idx], s_loading_name, sizeof s_loading_name);
     s_emu = s_emu_buf;
     memset(s_emu, 0, sizeof(Emu));
@@ -7752,7 +10411,7 @@ static void run_to(uint64_t c) { while (s_emu->cycles < c && !s_emu->stopped) tc
 static void save_selftest(int idx)
 {
     char path[160];
-    snprintf(path, sizeof path, "/sdcard/roms/%s", s_rom_file[idx]);
+    rom_path(path, sizeof path, s_rom_file[idx]);
     bool mm;
     s_emu = s_emu_buf; memset(s_emu, 0, sizeof(Emu));
     tc_profile_plus_color(&s_emu->dev);
@@ -7867,7 +10526,7 @@ static bool t18_session_bench(void)
     fclose(f);
     if (bmn) ESP_LOGI(TAG, "T18SESS: %d MyMeets messages in the session", bmn);
     if (!n) { free(ev); return false; }
-    char rp[160]; snprintf(rp, sizeof rp, "/sdcard/roms/%s", rom);
+    char rp[160]; rom_path(rp, sizeof rp, rom);
     struct stat st0;
     if (stat(rp, &st0) != 0 || !rom_store_load(rp, rom, (size_t)st0.st_size)) { ESP_LOGE(TAG, "T18SESS: no %s", rp); free(ev); return true; }
     static const uint8_t *blk[128];
@@ -8042,7 +10701,7 @@ static void run_t18_bench(void)
 #endif
     {   /* 2026-11-29: the owner's scene from the SD card (roms/on_magic_en.bin + saves/on_magic_en.sav), 20 s of
          * guest time with a press every 700 ms, game CPU at full speed: ESP time split per 5 s */
-        const char *rn = "on_magic_en.bin", *rp = "/sdcard/roms/on_magic_en.bin";   /* (on_fairy_en.bin also checked identical, 2026-12-03) */
+        const char *rn = "on_magic_en.bin"; char rp[160]; rom_path(rp, sizeof rp, rn);   /* (on_fairy_en.bin also checked identical, 2026-12-03) */
         struct stat st0;
         if (stat(rp, &st0) != 0 || !rom_store_load(rp, rn, (size_t)st0.st_size)) { ESP_LOGE(TAG, "T18SCENE: no %s", rp); return; }
         static const uint8_t *blk[128];
@@ -8199,6 +10858,43 @@ void app_main(void)
     esp_log_level_set("I2S_IF", ESP_LOG_WARN);
     esp_log_level_set("Adev_Codec", ESP_LOG_WARN);
     nvs_flash_init();
+#if CONFIG_ESP_SYSTEM_MEMPROT
+    {   /* (2026-12-05) memory protection on; the Meets/On translator opens "code from RAM" only while it runs */
+        uint32_t f = 0; bool mon = false, lk = false;
+        esp_mprot_get_pms_area(MEMPROT_PMS_AREA_IRAM0_3, &f, DEFAULT_CPU_NUM);
+        esp_mprot_get_monitor_en(MEMPROT_TYPE_IRAM0_SRAM, &mon, 0);
+        esp_mprot_is_conf_locked_any(&lk);
+        ESP_LOGI(TAG, "Memory protection: %s, running code from RAM %s%s", mon ? "on" : "OFF", (f & MEMPROT_OP_EXEC) ? "ALLOWED" : "blocked",
+                 lk ? " (locked)" : " (unlocked: Meets/On may open it)");
+    }
+#endif
+#if TL_MPTEST
+    {   /* ONE-TIME TEST: run a tiny function from ordinary internal RAM. With the protection working this must stop with
+         * a memory protection fault (the board restarts); remembered in NVS "dev"/"mptest" so it runs only once. */
+        nvs_handle_t h; uint8_t done = 0;
+        if (nvs_open("dev", NVS_READWRITE, &h) == ESP_OK) {
+            nvs_get_u8(h, "mptest", &done);
+            if (done) ESP_LOGI(TAG, "MPTEST: already done (the fault, if any, was printed at the previous start)");
+            else {
+                nvs_set_u8(h, "mptest", 1); nvs_commit(h);
+                static const uint8_t code[] = { 0x36, 0x41, 0x00, 0x2c, 0xa2, 0x1d, 0xf0, 0x00 };   /* entry a1,32; movi.n a2,42; retw.n */
+                uint8_t *d = heap_caps_malloc(64, MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT);
+                if (d && esp_ptr_in_diram_dram(d)) {
+                    memset(d, 0, 64); memcpy(d, code, sizeof code);
+                    __asm__ volatile("memw");
+                    int (*f42)(void) = (int (*)(void))esp_ptr_diram_dram_to_iram(d);
+                    ESP_LOGW(TAG, "MPTEST: running code from RAM at %p now - this MUST end in a memory protection fault", (void *)f42);
+                    vTaskDelay(pdMS_TO_TICKS(300));
+                    __asm__ volatile("isync");
+                    int r = f42();
+                    ESP_LOGE(TAG, "MPTEST: the code RAN (returned %d) - memory protection is NOT working", r);
+                } else ESP_LOGE(TAG, "MPTEST: no suitable RAM (%p)", d);
+                heap_caps_free(d);
+            }
+            nvs_close(h);
+        }
+    }
+#endif
 
     /* Emulator state first, in internal RAM (much faster than PSRAM). Done before the display
      * starts so it gets a clean contiguous block; the display/DMA buffers take what is left. */

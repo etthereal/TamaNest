@@ -37,7 +37,7 @@
 - Remove or quiet the temporary logs (TRACE, FLASHSAVE, LOC) and the `TL_*` one-off code.
 - Rename the binary, the log tag and the folder from TamaLauncher/lvgl_demo_v9 to TamaNest. If you do, change the
   binary name in `web/make_release.sh` to match.
-- The flash layout (two app slots) is already final, so later updates never need an erase.
+- Flash layout: two 3 MB app slots since 1.4.0 (were 2 MB). Devices still on the 2 MB layout need one USB reinstall from the website (no erase needed: settings and saves are kept; the ROM store refills itself). Online updates cannot change the layout; the firmware tells old-layout devices once per version and refuses an update that no longer fits.
 
 ## Update signing (since 2026-11-23)
 

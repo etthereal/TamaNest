@@ -175,9 +175,30 @@ static void row_pick(arm7_t *c, hrow_t *rw, const uint8_t *R0, uint32_t n, uint3
 
 /* one pixel as the firmware's per-pixel routine: the first layer from the top that covers it and is not
  * transparent; its value plus the layer's palette offset, 0 when none */
-static inline uint32_t pixel(arm7_t *c, const hrow_t *rw, const uint8_t *R0, uint32_t x, uint32_t y, uint32_t fb, uint32_t *cy, const uint16_t *hc)
+/* TamaNest 2026-12-08, Rurounik's Layer19: the layers at the top of a row that miss pixel x on the left (x < lx) or
+ * right (x >= lx + w) keep missing it until x reaches the next layer start or the end of the first covering layer,
+ * so they are walked once per such run; their guest cycles (K_XN / K_XB each) are still charged for every pixel.
+ * Unusual coordinates fall back to the per-pixel walk. Not used by T18_HLE_CHECK builds (which count every step). */
+#ifndef T18_HLE_CHECK
+static inline uint32_t hle_reject_prefix(const hrow_t *rw, uint32_t x, const uint16_t *hc, uint32_t *next, uint32_t *cost)
 {
-    for (uint32_t j = 0; j < rw->n; j++) {
+    uint32_t j = 0, stop = 255u, cy = 0;
+    for (; j < rw->n; ++j) {
+        const hent_t *E = &rw->e[j];
+        int32_t lx = E->lx;
+        if (lx < -255 || lx > 255 || x > 254u) break;
+        int32_t dx = (int32_t)x - lx;
+        if (dx < 0) { if ((uint32_t)lx < stop) stop = (uint32_t)lx; cy += hc[K_XN]; }
+        else if (dx >= E->w) cy += hc[K_XB];
+        else { uint32_t end = (uint32_t)(lx + E->w); if (end < stop) stop = end; break; }
+    }
+    *next = stop; *cost = cy;
+    return j;
+}
+#endif
+static inline uint32_t pixel(arm7_t *c, const hrow_t *rw, const uint8_t *R0, uint32_t x, uint32_t y, uint32_t fb, uint32_t *cy, const uint16_t *hc, uint32_t first)
+{
+    for (uint32_t j = first; j < rw->n; j++) {
         const hent_t *E = &rw->e[j];
         int32_t dx = (int16_t)(uint16_t)(x - (uint32_t)(uint16_t)E->lx);
         if (dx < 0) { HKC(K_XN); continue; }
@@ -266,6 +287,23 @@ static inline uint16_t *fb_row(arm7_t *c, uint32_t a, uint32_t n, uint32_t idx)
 #define HLE_OPT
 #endif
 /* 1: done (or a slice of it), 0: not taken (the guest code runs) */
+/* TamaNest 2026-12-08, Rurounik's Render18: the cycle cut-off of a fill slice worked out once per call instead of a
+ * 64-bit multiply per pixel. Same decision as before: c->cycles does not change inside the call, so
+ * cycles + scaled * mult >= target  <=>  scaled >= ceil((target - cycles) / mult); unusual cases use the old test. */
+static inline uint32_t hle_slice_limit(uint64_t origin, uint64_t target, uint32_t mult)
+{
+    if (!mult || target < origin || target - origin > UINT32_MAX ||
+        origin > UINT64_MAX - (uint64_t)(UINT32_MAX >> 4) * mult) return UINT32_MAX;
+    uint32_t delta = (uint32_t)(target - origin);
+    return delta / mult + (delta % mult != 0u);
+}
+static inline __attribute__((always_inline)) int hle_slice_due(uint64_t current, uint64_t origin, uint64_t target,
+                                                                 uint32_t mult, uint32_t scaled, uint32_t limit)
+{
+    if (limit != UINT32_MAX && current == origin) return scaled >= limit;
+    return current + (uint64_t)scaled * mult >= target;
+}
+
 HLE_OPT static int t18_hle_fill(arm7_t *c, uint64_t target)
 {
     const uint8_t *p = sp_(t18_hle_pc);
@@ -286,11 +324,24 @@ HLE_OPT static int t18_hle_fill(arm7_t *c, uint64_t target)
     const uint8_t *T = sp_(hv.tr + hv.toff);   /* the colour tables: SRAM outside the hole (checked by the search) */
     uint32_t y = hv.y, x = hv.x, idx = hv.idx;
     hrow_t rw;
+    const uint64_t slice_origin = c->cycles;
+    const uint32_t slice_limit = hle_slice_limit(slice_origin, target, mult);
     while (y <= y1) {
         row_pick(c, &rw, R0, n, y, hc);
         uint16_t *fp = fb_row(c, fb + (idx << 1), x1 + 1u - x, idx);
+#ifndef T18_HLE_CHECK
+        uint32_t span_end = 0, span_first = 0, span_cost = 0;
+#endif
         while (x <= x1) {
-            uint32_t v = rw.slow ? pixel_all(c, R0, n, x, y, fb, &cyc, hc) : pixel(c, &rw, R0, x, y, fb, &cyc, hc);
+            uint32_t first = 0;
+#ifndef T18_HLE_CHECK
+            if (!rw.slow) {
+                if (x >= span_end) span_first = hle_reject_prefix(&rw, x, hc, &span_end, &span_cost);
+                first = span_first;
+                cyc += span_cost;
+            }
+#endif
+            uint32_t v = rw.slow ? pixel_all(c, R0, n, x, y, fb, &cyc, hc) : pixel(c, &rw, R0, x, y, fb, &cyc, hc, first);
 #ifdef T18_HLE_CHECK
             rej_count(R0, n, y);
 #endif
@@ -313,7 +364,8 @@ HLE_OPT static int t18_hle_fill(arm7_t *c, uint64_t target)
 #endif
             if (fp) *fp++ = (uint16_t)px; else wr16(c, fb + (idx << 1), px);
             idx = (idx + 1u) & 0xFFFFu; x = (x + 1u) & 0xFFu;
-            if (HF_SLICE && x <= x1 && c->cycles + (uint64_t)((cyc * t18_hle_q) >> 4) * mult >= target) {
+            if (HF_SLICE && x <= x1 && hle_slice_due(c->cycles, slice_origin, target, mult,
+                                                     (cyc * t18_hle_q) >> 4, slice_limit)) {
                 hv.y = (uint8_t)y; hv.x = (uint8_t)x; hv.idx = (uint16_t)idx;
                 c->cycles += (uint64_t)((cyc * t18_hle_q) >> 4) * mult;
                 return 1;
@@ -367,7 +419,7 @@ static int t18_hle_pix(arm7_t *c)
     uint32_t sum = 2166136261u;
     for (uint32_t i = 0; i < n * 20u; i += 4) sum = (sum ^ g32(R0 + i)) * 16777619u;
     if (y != rw_y || sum != rw_sum || n != rw_n) { row_pick(c, &rw, R0, n, y, hc); rw_y = y; rw_sum = sum; rw_n = n; }
-    uint32_t v = rw.slow ? pixel_all(c, R0, n, x, y, fb, &cyc, hc) : pixel(c, &rw, R0, x, y, fb, &cyc, hc);
+    uint32_t v = rw.slow ? pixel_all(c, R0, n, x, y, fb, &cyc, hc) : pixel(c, &rw, R0, x, y, fb, &cyc, hc, 0);
 #ifdef T18_PIX_CHECK
     /* the Mac: the firmware's code runs on; its result is compared when it returns (sv.c) */
     t18_pix_want = v; t18_pix_lr = c->r[14] & ~1u; t18_pix_sp = c->r[13]; t18_pix_pend = 1; t18_pix_cyc = cyc;
@@ -425,9 +477,12 @@ HLE_COLD int t18_hle_find(void)
         { void t18_leaf_find(void); t18_leaf_find(); }   /* TamaNest: the polling routines (t18cpu.c) */
 #ifdef T18_XJIT
         { void t18_spi_find(void); t18_spi_find(); }     /* TamaNest: the flash byte loop (t18cpu.c) */
-        { void t18_sx_find(void); t18_sx_find(); }
-        { void t18_mc_find(void); t18_mc_find(); }       /* TamaNest: the byte copy (t18cpu.c) */       /* TamaNest: the flash send-and-receive loop (t18cpu.c) */
+        { void t18_sx_find(void); t18_sx_find(); }       /* TamaNest: the flash send-and-receive loop (t18cpu.c) */
+        { void t18_mc_find(void); t18_mc_find(); }       /* TamaNest: the byte copy (t18cpu.c) */
         { void t18_dl_find(void); t18_dl_find(); }       /* TamaNest: the Bluetooth module's delay loops (t18cpu.c) */
+#endif
+#ifdef T18_THUMB_FAST
+        { void t18_fp_find(void); t18_fp_find(); }       /* TamaNest: the flash driver's program call (t18cpu.c) */
 #endif
 #endif
         return 1;

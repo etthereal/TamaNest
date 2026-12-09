@@ -1,6 +1,7 @@
 /* Battery on the Waveshare ESP32-S3-Touch-LCD-1.54 (2026-12-04): no fuel gauge chip. The battery voltage comes through
  * a divider (x3) to GPIO1 (ADC1 channel 0), the charger's status pin GPIO3 is low while charging, and GPIO2 holds the
  * power switch on (Waveshare's bsp_power_manager.c). The percentage is estimated from the voltage. */
+#include "rtc_pcf85063.h"
 #include "battery_axp2101.h"
 #include "bsp/esp-bsp.h"
 #if CONFIG_TAMANEST_BOARD_LCD154
@@ -75,6 +76,7 @@ bool battery_usb_power(void)
 
 void battery_power_off(void)
 {
+    rtc_save_time();                               /* no clock chip: start from this time next power-on */
     bsp_power_latch(false);                        /* on battery the board switches off; on USB it stays on */
 }
 #endif

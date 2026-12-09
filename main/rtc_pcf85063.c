@@ -66,23 +66,65 @@ int rtc_days_in_month(int year, int month)
 
 #if CONFIG_TAMANEST_BOARD_LCD154
 /* The 1.54-inch board has no clock chip: the ESP32's own clock (it keeps time through restarts and light sleep, not
- * when the power goes). TamaNest asks for the time after a power loss (year before 2025 = lost). */
+ * when the power goes). So TamaNest remembers the time (NVS "clock"/"last": every 10 minutes, when it switches off and
+ * whenever the time is set) and starts from it after a power loss (owner 2026-12-05: not from 1 January). That time
+ * is behind by however long the board was off, so it counts as "lost" until the player keeps it or sets the time. */
 #include <sys/time.h>
 #include <time.h>
+#include "nvs.h"
+#define RTC_VALID_FROM 1735689600u                 /* 2025-01-01 00:00 */
+static bool s_unsure;                              /* restored from the last switch-off, not confirmed yet */
+static void restore_once(void)
+{
+    static bool done;
+    if (done) return;
+    struct timeval tv; gettimeofday(&tv, NULL);
+    if ((uint32_t)tv.tv_sec >= RTC_VALID_FROM) { done = true; return; }   /* kept through a restart */
+    nvs_handle_t h;
+    if (nvs_open("clock", NVS_READONLY, &h) != ESP_OK) {
+        if (nvs_open("settings", NVS_READONLY, &h) == ESP_OK) { nvs_close(h); done = true; }   /* NVS up, nothing saved yet */
+        return;                                    /* (NVS not started yet: try again later) */
+    }
+    done = true;
+    uint32_t last = 0;
+    nvs_get_u32(h, "last", &last);
+    nvs_close(h);
+    if (last < RTC_VALID_FROM) return;
+    struct timeval nt = { .tv_sec = (time_t)last, .tv_usec = 0 };
+    settimeofday(&nt, NULL);
+    s_unsure = true;
+    ESP_LOGI(TAG, "No clock chip: starting from the time TamaNest was switched off");
+}
 bool rtc_read(rtc_time_t *t, bool *lost)
 {
+    restore_once();
     struct timeval tv; gettimeofday(&tv, NULL);
     rtc_from_secs((uint32_t)tv.tv_sec, t);
-    if (lost) *lost = t->year < 2025;
+    if (lost) *lost = t->year < 2025 || s_unsure;
     return true;
 }
 bool rtc_write(const rtc_time_t *t)
 {
     struct timeval tv = { .tv_sec = rtc_to_secs(t), .tv_usec = 0 };
     settimeofday(&tv, NULL);
+    s_unsure = false;
+    rtc_save_time();
     return true;
 }
+void rtc_save_time(void)
+{
+    struct timeval tv; gettimeofday(&tv, NULL);
+    if ((uint32_t)tv.tv_sec < RTC_VALID_FROM) return;
+    nvs_handle_t h;
+    if (nvs_open("clock", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u32(h, "last", (uint32_t)tv.tv_sec);
+    nvs_commit(h);
+    nvs_close(h);
+}
+bool rtc_restored(void) { restore_once(); return s_unsure; }
 #else
+void rtc_save_time(void) {}
+bool rtc_restored(void) { return false; }
 bool rtc_read(rtc_time_t *t, bool *lost)
 {
     if (!rtc_dev()) return false;

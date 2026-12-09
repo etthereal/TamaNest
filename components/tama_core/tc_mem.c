@@ -92,8 +92,21 @@ static inline const uint8_t *rom_src_ptr(Emu *e, uint32_t off)
     return p ? p + (off & 0xFFFFu) : rom_ff;
 }
 /* Slow path: parameter block, written copies, spare pages, erased blocks. */
+/* (diagnostics 2026-12-06) ESP time between peripheral ticks, charged to the guest pc at the tick (32-byte buckets) */
+uint32_t tc_dg_h; uint32_t tc_dg_k[256]; uint64_t tc_dg_v[256]; uint32_t tc_dg_c[256];
+void tc_dg_pc_add(uint32_t pc, uint32_t h)
+{
+    uint32_t k = (pc >> 5) | 0x80000000u, i = (k * 2654435761u) >> 24;
+    for (int n = 0; n < 256; n++, i = (i + 1) & 255) {
+        if (tc_dg_k[i] == k) { tc_dg_v[i] += h; tc_dg_c[i]++; return; }
+        if (!tc_dg_k[i]) { tc_dg_k[i] = k; tc_dg_v[i] = h; tc_dg_c[i] = 1; return; }
+    }
+}
+uint32_t tc_dg_slow, tc_dg_blk[128];
+uint32_t tc_side_last;               /* (diagnostics 2026-12-06) ROM reads through the slow path, per 64 KB block */
 __attribute__((noinline)) static const uint8_t *rom_slow(Emu *e, uint32_t off)
 {
+    tc_dg_slow++; tc_dg_blk[(off >> 16) & 127u]++;
     for (int i = 0; i < e->ovl.n; i++)
         if (off - e->ovl.base[i] < OVL_SIZE) return e->ovl.mem[i] + (off - e->ovl.base[i]);
     return rom_src_ptr(e, off);
@@ -329,7 +342,7 @@ uint8_t mem_read8(Emu *e, uint32_t a)
         return *rom_ptr(e, a - dev->rom_base);
     }
     if (a - dev->a0ram_base < dev->a0ram_size)  return e->a0ram[a - dev->a0ram_base];
-    if (a - dev->io_base < dev->io_size) { tc_prof.io_rd++; prof_io(a); if (!io_read_quiet(a)) tc_side_ops++; return periph_read8(e, a); }
+    if (a - dev->io_base < dev->io_size) { tc_prof.io_rd++; prof_io(a); if (!io_read_quiet(a)) { tc_side_ops++; tc_side_last = a; } return periph_read8(e, a); }
     if (a - dev->ivram_base < dev->ivram_size)  return e->ivram[a - dev->ivram_base];
     if (a - dev->dstram_base < dev->dstram_size) return e->dstram[a - dev->dstram_base];
     return 0;
@@ -338,7 +351,7 @@ uint8_t mem_read8(Emu *e, uint32_t a)
 void mem_write8(Emu *e, uint32_t a, uint8_t v)
 {
     DEV;
-    tc_prof.mem_wr++; tc_slow_ops++; tc_side_ops++;
+    tc_prof.mem_wr++; tc_slow_ops++; tc_side_ops++; tc_side_last = a;
     if (a - dev->a0ram_base < dev->a0ram_size) { e->a0ram[a - dev->a0ram_base] = v; return; }
     if (a == dev->lcd_cmd_addr)  { e->lcd_writes++; lcd_cmd(e, v);  return; }
     if (a == dev->lcd_data_addr) { e->lcd_writes++; lcd_data(e, v); return; }
@@ -381,14 +394,14 @@ uint32_t mem_read32(Emu *e, uint32_t a)
         const uint8_t *p = e->a0ram + (a - dev->a0ram_base);
         return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
     }
-    if (a - dev->io_base < dev->io_size - 3) { tc_prof.io_rd++; prof_io(a); if (!io_read_quiet(a)) tc_side_ops++; return periph_read32(e, a); }
+    if (a - dev->io_base < dev->io_size - 3) { tc_prof.io_rd++; prof_io(a); if (!io_read_quiet(a)) { tc_side_ops++; tc_side_last = a; } return periph_read32(e, a); }
     return (uint32_t)mem_read16(e, a) | ((uint32_t)mem_read16(e, a + 2) << 16);
 }
 
 void mem_write16(Emu *e, uint32_t a, uint16_t v)
 {
     DEV;
-    tc_prof.mem_wr++; tc_slow_ops++; tc_side_ops++;
+    tc_prof.mem_wr++; tc_slow_ops++; tc_side_ops++; tc_side_last = a;
     if (a - dev->a0ram_base < dev->a0ram_size - 1) {
         e->a0ram[a - dev->a0ram_base] = (uint8_t)v;
         e->a0ram[a - dev->a0ram_base + 1] = (uint8_t)(v >> 8);
@@ -402,7 +415,7 @@ void mem_write16(Emu *e, uint32_t a, uint16_t v)
 void mem_write32(Emu *e, uint32_t a, uint32_t v)
 {
     DEV;
-    tc_prof.mem_wr++; tc_slow_ops++; tc_side_ops++;
+    tc_prof.mem_wr++; tc_slow_ops++; tc_side_ops++; tc_side_last = a;
     if (a - dev->a0ram_base < dev->a0ram_size - 3) {
         uint8_t *p = e->a0ram + (a - dev->a0ram_base);
         p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);

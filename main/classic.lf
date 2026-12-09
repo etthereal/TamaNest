@@ -1,0 +1,9 @@
+# Classic toys: their larger buffers live in PSRAM so internal RAM stays free for Wi-Fi.
+# (Only data that is not touched on every emulated instruction; the cores' hot RAM stays inside.)
+[mapping:classic_ext]
+archive: libmain.a
+entries:
+    classic_game (extram_bss)
+    t7_eeprom (extram_bss)
+    tn_t7_port (extram_bss)
+    t7_sound (extram_bss)
