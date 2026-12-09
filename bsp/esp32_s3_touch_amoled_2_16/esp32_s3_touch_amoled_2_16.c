@@ -14,7 +14,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#include "esp_lcd_co5300.h"
+#include "esp_lcd_panel_vendor.h"
 #include "esp_lcd_touch_cst9217.h"
 
 #include "esp_codec_dev_defaults.h"
@@ -22,20 +22,20 @@
 #include "bsp_err_check.h"
 #include "bsp/display.h"
 #include "bsp/touch.h"
+#include "driver/ledc.h"
 
-static const char *TAG = "ESP32-S3-Touch-AMOLED-2.16";
+static const char *TAG = "ESP32-S3-LCD-1.3";
 
-static i2c_master_bus_handle_t i2c_handle = NULL; // I2C Handle
+static i2c_master_bus_handle_t i2c_handle = NULL;
 static bool i2c_initialized = false;
 static lv_indev_t *disp_indev = NULL;
-sdmmc_card_t *bsp_sdcard = NULL; // Global uSD card handler
-static esp_lcd_touch_handle_t tp = NULL;
-static esp_lcd_panel_handle_t panel_handle = NULL; // LCD panel handle
+sdmmc_card_t *bsp_sdcard = NULL;
+static esp_lcd_panel_handle_t panel_handle = NULL;
 static esp_lcd_panel_io_handle_t io_handle = NULL;
 uint8_t brightness;
 static i2s_chan_handle_t i2s_tx_chan = NULL;
 static i2s_chan_handle_t i2s_rx_chan = NULL;
-static const audio_codec_data_if_t *i2s_data_if = NULL; /* Codec data interface */
+static const audio_codec_data_if_t *i2s_data_if = NULL;
 
 #define BSP_ES7210_CODEC_ADDR ES7210_CODEC_DEFAULT_ADDR
 #define BSP_I2S_GPIO_CFG       \
@@ -52,26 +52,6 @@ static const audio_codec_data_if_t *i2s_data_if = NULL; /* Codec data interface 
         },                     \
     }
 
-static const co5300_lcd_init_cmd_t lcd_init_cmds[] = {
-    {0x11, (uint8_t[]){0x00}, 0, 600}, // Sleep out
-
-    {0xFE, (uint8_t[]){0x20}, 1, 0},
-    {0x19, (uint8_t[]){0x10}, 1, 0},
-    {0x1C, (uint8_t[]){0xA0}, 1, 0},
-
-    {0xFE, (uint8_t[]){0x00}, 1, 0},
-    {0xC4, (uint8_t[]){0x80}, 1, 0},
-    {0x3A, (uint8_t[]){0x55}, 1, 0},
-    {0x35, (uint8_t[]){0x00}, 1, 0},
-    {0x53, (uint8_t[]){0x20}, 1, 0},
-    {0x51, (uint8_t[]){0x00}, 1, 0},   /* TamaNest: start dark - the panel keeps its old picture through a reset (green flash); TamaNest sets the brightness after its first frame */
-    {0x63, (uint8_t[]){0xFF}, 1, 0},
-    {0x2A, (uint8_t[]){0x00, 0x00, 0x01, 0xDF}, 4, 0},
-    {0x2B, (uint8_t[]){0x00, 0x00, 0x01, 0xDF}, 4, 0},
-    {0x36, (uint8_t[]){0xA0}, 1, 0},
-    {0x29, (uint8_t[]){0x00}, 0, 600},
-};
-
 #define BSP_I2S_DUPLEX_MONO_CFG(_sample_rate)                                                         \
     {                                                                                                 \
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(_sample_rate),                                          \
@@ -79,14 +59,8 @@ static const co5300_lcd_init_cmd_t lcd_init_cmds[] = {
         .gpio_cfg = BSP_I2S_GPIO_CFG,                                                                 \
     }
 
-/**************************************************************************************************
- *
- * I2C Function
- *
- **************************************************************************************************/
 esp_err_t bsp_i2c_init(void)
 {
-    /* I2C was initialized before */
     if (i2c_initialized)
     {
         return ESP_OK;
@@ -101,7 +75,6 @@ esp_err_t bsp_i2c_init(void)
     BSP_ERROR_CHECK_RETURN_ERR(i2c_new_master_bus(&i2c_bus_conf, &i2c_handle));
 
     i2c_initialized = true;
-
     return ESP_OK;
 }
 
@@ -132,7 +105,6 @@ esp_err_t bsp_spiffs_mount(void)
     };
 
     esp_err_t ret_val = esp_vfs_spiffs_register(&conf);
-
     BSP_ERROR_CHECK_RETURN_ERR(ret_val);
 
     size_t total = 0, used = 0;
@@ -190,8 +162,6 @@ esp_err_t bsp_sdcard_mount(void)
     return esp_vfs_fat_sdmmc_mount(BSP_SD_MOUNT_POINT, &host, &slot_config, &mount_config, &bsp_sdcard);
 }
 
-/* TamaNest (2026-11-23): start the card WITHOUT its file system, for USB DRIVE mode - so a card that TamaNest
- * cannot read (e.g. exFAT) can still be shown to a computer and reformatted there. Sets bsp_sdcard. */
 esp_err_t bsp_sdcard_init_raw(void)
 {
     if (bsp_sdcard) return ESP_OK;
@@ -203,7 +173,7 @@ esp_err_t bsp_sdcard_init_raw(void)
         .cd = SDMMC_SLOT_NO_CD, .wp = SDMMC_SLOT_NO_WP, .width = 1, .flags = 0,
     };
     esp_err_t e = sdmmc_host_init();
-    if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) return e;   /* already initialised is fine */
+    if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) return e;
     e = sdmmc_host_init_slot(host.slot, &slot_config);
     if (e != ESP_OK) return e;
     sdmmc_card_t *card = calloc(1, sizeof *card);
@@ -224,16 +194,13 @@ esp_err_t bsp_audio_init(const i2s_std_config_t *i2s_config)
     esp_err_t ret = ESP_FAIL;
     if (i2s_tx_chan && i2s_rx_chan)
     {
-        /* Audio was initialized before */
         return ESP_OK;
     }
 
-    /* Setup I2S peripheral */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(CONFIG_BSP_I2S_NUM, I2S_ROLE_MASTER);
-    chan_cfg.auto_clear = true; // Auto clear the legacy data in the DMA buffer
+    chan_cfg.auto_clear = true;
     BSP_ERROR_CHECK_RETURN_ERR(i2s_new_channel(&chan_cfg, &i2s_tx_chan, &i2s_rx_chan));
 
-    /* Setup I2S channels */
     const i2s_std_config_t std_cfg_default = BSP_I2S_DUPLEX_MONO_CFG(22050);
     const i2s_std_config_t *p_i2s_cfg = &std_cfg_default;
     if (i2s_config != NULL)
@@ -249,8 +216,6 @@ esp_err_t bsp_audio_init(const i2s_std_config_t *i2s_config)
     if (i2s_rx_chan != NULL)
     {
         ESP_GOTO_ON_ERROR(i2s_channel_init_std_mode(i2s_rx_chan, p_i2s_cfg), err, TAG, "I2S channel initialization failed");
-        /* TamaLauncher (2026-11-21): the microphone channel is not enabled. An enabled I2S channel holds a power
-         * lock that keeps the chip out of light sleep for good, and the launcher never records sound. */
     }
 
     audio_codec_i2s_cfg_t i2s_cfg = {
@@ -278,117 +243,61 @@ err:
 
 esp_codec_dev_handle_t bsp_audio_codec_speaker_init(void)
 {
-    if (i2s_data_if == NULL)
-    {
-        /* Initilize I2C */
-        BSP_ERROR_CHECK_RETURN_NULL(bsp_i2c_init());
-        /* Configure I2S peripheral and Power Amplifier */
-        BSP_ERROR_CHECK_RETURN_NULL(bsp_audio_init(NULL));
-    }
-    assert(i2s_data_if);
-
-    const audio_codec_gpio_if_t *gpio_if = audio_codec_new_gpio();
-
-    audio_codec_i2c_cfg_t i2c_cfg = {
-        .port = BSP_I2C_NUM,
-        .addr = ES8311_CODEC_DEFAULT_ADDR,
-        .bus_handle = i2c_handle,
-    };
-    const audio_codec_ctrl_if_t *i2c_ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg);
-    BSP_NULL_CHECK(i2c_ctrl_if, NULL);
-
-    esp_codec_dev_hw_gain_t gain = {
-        .pa_voltage = 5.0,
-        .codec_dac_voltage = 3.3,
-    };
-
-    es8311_codec_cfg_t es8311_cfg = {
-        .ctrl_if = i2c_ctrl_if,
-        .gpio_if = gpio_if,
-        .codec_mode = ESP_CODEC_DEV_WORK_MODE_DAC,
-        .pa_pin = BSP_POWER_AMP_IO,
-        .pa_reverted = false,
-        .master_mode = false,
-        .use_mclk = true,
-        .digital_mic = false,
-        .invert_mclk = false,
-        .invert_sclk = false,
-        .hw_gain = gain,
-    };
-    const audio_codec_if_t *es8311_dev = es8311_codec_new(&es8311_cfg);
-    BSP_NULL_CHECK(es8311_dev, NULL);
-
-    esp_codec_dev_cfg_t codec_dev_cfg = {
-        .dev_type = ESP_CODEC_DEV_TYPE_OUT,
-        .codec_if = es8311_dev,
-        .data_if = i2s_data_if,
-    };
-    return esp_codec_dev_new(&codec_dev_cfg);
+    return NULL;
 }
 
 esp_codec_dev_handle_t bsp_audio_codec_microphone_init(void)
 {
-    if (i2s_data_if == NULL)
-    {
-        /* Initilize I2C */
-        BSP_ERROR_CHECK_RETURN_NULL(bsp_i2c_init());
-        /* Configure I2S peripheral and Power Amplifier */
-        BSP_ERROR_CHECK_RETURN_NULL(bsp_audio_init(NULL));
-    }
-    assert(i2s_data_if);
-
-    audio_codec_i2c_cfg_t i2c_cfg = {
-        .port = BSP_I2C_NUM,
-        .addr = BSP_ES7210_CODEC_ADDR,
-        .bus_handle = i2c_handle,
-    };
-    const audio_codec_ctrl_if_t *i2c_ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg);
-    BSP_NULL_CHECK(i2c_ctrl_if, NULL);
-
-    es7210_codec_cfg_t es7210_cfg = {
-        .ctrl_if = i2c_ctrl_if,
-    };
-    const audio_codec_if_t *es7210_dev = es7210_codec_new(&es7210_cfg);
-    BSP_NULL_CHECK(es7210_dev, NULL);
-
-    esp_codec_dev_cfg_t codec_es7210_dev_cfg = {
-        .dev_type = ESP_CODEC_DEV_TYPE_IN,
-        .codec_if = es7210_dev,
-        .data_if = i2s_data_if,
-    };
-    return esp_codec_dev_new(&codec_es7210_dev_cfg);
+    return NULL;
 }
+
+static bool s_bl_inited = false;
 
 esp_err_t bsp_display_brightness_init(void)
 {
-    return bsp_display_brightness_set(0);   /* TamaNest: dark until the first frame (was 100) */
+    if (!s_bl_inited && BSP_LCD_BACKLIGHT != GPIO_NUM_NC)
+    {
+        const ledc_timer_config_t lcd_backlight_timer = {
+            .speed_mode = LEDC_LOW_SPEED_MODE,
+            .duty_resolution = LEDC_TIMER_10_BIT,
+            .timer_num = LEDC_TIMER_1,
+            .freq_hz = 5000,
+            .clk_cfg = LEDC_AUTO_CLK,
+        };
+        ESP_ERROR_CHECK(ledc_timer_config(&lcd_backlight_timer));
+
+        const ledc_channel_config_t lcd_backlight_channel = {
+            .gpio_num = BSP_LCD_BACKLIGHT,
+            .speed_mode = LEDC_LOW_SPEED_MODE,
+            .channel = LEDC_CHANNEL_1,
+            .intr_type = LEDC_INTR_DISABLE,
+            .timer_sel = LEDC_TIMER_1,
+            .duty = 0,
+            .hpoint = 0,
+        };
+        ESP_ERROR_CHECK(ledc_channel_config(&lcd_backlight_channel));
+        s_bl_inited = true;
+    }
     bsp_display_brightness_set(100);
     return ESP_OK;
 }
 
 esp_err_t bsp_display_brightness_set(int brightness_percent)
 {
-    if (panel_handle == NULL)
-    {
-        ESP_LOGE(TAG, "Panel handle is not initialized");
-        return ESP_ERR_INVALID_STATE;
-    }
+    if (brightness_percent > 100) brightness_percent = 100;
+    if (brightness_percent < 0) brightness_percent = 0;
 
-    if (brightness_percent < 0 || brightness_percent > 100)
+    if (BSP_LCD_BACKLIGHT != GPIO_NUM_NC)
     {
-        ESP_LOGE(TAG, "Invalid brightness percentage. Should be between 0 and 100.");
-        return ESP_ERR_INVALID_ARG;
+        if (!s_bl_inited)
+        {
+            bsp_display_brightness_init();
+        }
+        uint32_t duty = (uint32_t)((brightness_percent * 1023) / 100);
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, duty);
+        ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
     }
-
     brightness = (uint8_t)(brightness_percent * 255 / 100);
-
-    uint32_t lcd_cmd = 0x51;
-    lcd_cmd &= 0xff;
-    lcd_cmd <<= 8;
-    lcd_cmd |= 0x02 << 24;
-    uint8_t param = brightness;
-    esp_lcd_panel_io_tx_param(io_handle, lcd_cmd, &param, 1);
-
     return ESP_OK;
 }
 
@@ -421,14 +330,11 @@ static void rounder_event_cb(lv_event_t *e)
     lv_area_t *area = (lv_area_t *)lv_event_get_param(e);
     uint16_t x1 = area->x1;
     uint16_t x2 = area->x2;
-
     uint16_t y1 = area->y1;
     uint16_t y2 = area->y2;
 
-    // round the start of coordinate down to the nearest 2M number
     area->x1 = (x1 >> 1) << 1;
     area->y1 = (y1 >> 1) << 1;
-    // round the end of coordinate up to the nearest 2N+1 number
     area->x2 = ((x2 >> 1) << 1) + 1;
     area->y2 = ((y2 >> 1) << 1) + 1;
 }
@@ -437,54 +343,53 @@ static void bsp_lvgl_rounder_cb(lv_disp_drv_t *disp_drv, lv_area_t *area)
 {
     uint16_t x1 = area->x1;
     uint16_t x2 = area->x2;
-
     uint16_t y1 = area->y1;
     uint16_t y2 = area->y2;
 
-    // round the start of coordinate down to the nearest 2M number
     area->x1 = (x1 >> 1) << 1;
     area->y1 = (y1 >> 1) << 1;
-    // round the end of coordinate up to the nearest 2N+1 number
     area->x2 = ((x2 >> 1) << 1) + 1;
     area->y2 = ((y2 >> 1) << 1) + 1;
 }
 #endif
-/* TamaLauncher: the panel IO handle, to read the panel (scanline) */
+
 esp_lcd_panel_io_handle_t bsp_display_get_io(void) { return io_handle; }
 
 esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_handle_t *ret_panel, esp_lcd_panel_io_handle_t *ret_io)
 {
-    esp_err_t ret = ESP_OK;
     assert(config != NULL && config->max_transfer_sz > 0);
 
-    ESP_LOGI(TAG, "Initialize SPI bus");
-    const spi_bus_config_t buscfg = CO5300_PANEL_BUS_QSPI_CONFIG(BSP_LCD_PCLK,
-                                                                 BSP_LCD_DATA0,
-                                                                 BSP_LCD_DATA1,
-                                                                 BSP_LCD_DATA2,
-                                                                 BSP_LCD_DATA3,
-                                                                 config->max_transfer_sz);
+    ESP_LOGI(TAG, "Initialize SPI bus (ST7789)");
+    const spi_bus_config_t buscfg = {
+        .sclk_io_num = BSP_LCD_PCLK,
+        .mosi_io_num = BSP_LCD_DATA0,
+        .miso_io_num = GPIO_NUM_NC,
+        .quadwp_io_num = GPIO_NUM_NC,
+        .quadhd_io_num = GPIO_NUM_NC,
+        .max_transfer_sz = config->max_transfer_sz,
+    };
     ESP_ERROR_CHECK(spi_bus_initialize(BSP_LCD_SPI_NUM, &buscfg, SPI_DMA_CH_AUTO));
 
-    esp_lcd_panel_io_spi_config_t io_config = CO5300_PANEL_IO_QSPI_CONFIG(BSP_LCD_CS, NULL, NULL);
-    io_config.trans_queue_depth = 3;
-    co5300_vendor_config_t vendor_config = {
-        .init_cmds = lcd_init_cmds,
-        .init_cmds_size = sizeof(lcd_init_cmds) / sizeof(lcd_init_cmds[0]),
-        .flags = {
-            .use_qspi_interface = 1,
-        },
+    esp_lcd_panel_io_spi_config_t io_config = {
+        .dc_gpio_num = BSP_LCD_DC,
+        .cs_gpio_num = BSP_LCD_CS,
+        .pclk_hz = 40 * 1000 * 1000,
+        .lcd_cmd_bits = 8,
+        .lcd_param_bits = 8,
+        .spi_mode = 0,
+        .trans_queue_depth = 10,
     };
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)BSP_LCD_SPI_NUM, &io_config, &io_handle));
+
     const esp_lcd_panel_dev_config_t panel_config = {
         .reset_gpio_num = BSP_LCD_RST,
         .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
-        .bits_per_pixel = BSP_LCD_BITS_PER_PIXEL,
-        .vendor_config = &vendor_config,
+        .bits_per_pixel = 16,
     };
-    ESP_ERROR_CHECK(esp_lcd_new_panel_co5300(io_handle, &panel_config, &panel_handle));
+    ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(io_handle, &panel_config, &panel_handle));
     esp_lcd_panel_reset(panel_handle);
     esp_lcd_panel_init(panel_handle);
+    esp_lcd_panel_invert_color(panel_handle, true);
     esp_lcd_panel_disp_on_off(panel_handle, true);
 
     if (ret_panel)
@@ -495,36 +400,14 @@ esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_hand
     {
         *ret_io = io_handle;
     }
-    return ret;
+    return ESP_OK;
 }
 
 esp_err_t bsp_touch_new(const bsp_display_cfg_t *cfg, esp_lcd_touch_handle_t *ret_touch)
 {
-    assert(cfg != NULL);
-    /* Initilize I2C */
-    BSP_ERROR_CHECK_RETURN_ERR(bsp_i2c_init());
-
-    /* Initialize touch */
-    const esp_lcd_touch_config_t tp_cfg = {
-        .x_max = BSP_LCD_H_RES,
-        .y_max = BSP_LCD_V_RES,
-        .rst_gpio_num = BSP_LCD_TOUCH_RST, // Shared with LCD reset
-        .int_gpio_num = BSP_LCD_TOUCH_INT,
-        .levels = {
-            .reset = 0,
-            .interrupt = 0,
-        },
-        .flags = {
-            .swap_xy = cfg->touch_flags.swap_xy,
-            .mirror_x = cfg->touch_flags.mirror_x,
-            .mirror_y = cfg->touch_flags.mirror_y,
-        },
-    };
-    esp_lcd_panel_io_handle_t tp_io_handle = NULL;
-    esp_lcd_panel_io_i2c_config_t tp_io_config = ESP_LCD_TOUCH_IO_I2C_CST9217_CONFIG();
-    tp_io_config.scl_speed_hz = CONFIG_BSP_I2C_CLK_SPEED_HZ;
-    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_i2c(i2c_handle, &tp_io_config, &tp_io_handle), TAG, "");
-    return esp_lcd_touch_new_i2c_cst9217(tp_io_handle, &tp_cfg, ret_touch);
+    (void)cfg;
+    (void)ret_touch;
+    return ESP_ERR_NOT_SUPPORTED;
 }
 
 static lv_display_t *bsp_display_lcd_init(const bsp_display_cfg_t *cfg)
@@ -545,7 +428,7 @@ static lv_display_t *bsp_display_lcd_init(const bsp_display_cfg_t *cfg)
             .rotation = cfg->rotation,
             .hor_res = BSP_LCD_H_RES,
             .ver_res = BSP_LCD_V_RES,
-            .buffer_height = 16,   /* TamaNest: was 50 (48 KB internal bounce per flush; 16 rows = 15 KB) */
+            .buffer_height = 16,
             .use_psram = true,
             .enable_ppa_accel = false,
             .require_double_buffer = true,
@@ -572,22 +455,6 @@ static lv_display_t *bsp_display_lcd_init(const bsp_display_cfg_t *cfg)
     return disp;
 }
 
-static lv_indev_t *bsp_display_indev_init(const bsp_display_cfg_t *cfg, lv_display_t *disp)
-{
-    assert(cfg != NULL);
-    BSP_ERROR_CHECK_RETURN_NULL(bsp_touch_new(cfg, &tp));
-    assert(tp);
-
-    const esp_lv_adapter_touch_config_t touch_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, tp);
-
-    return esp_lv_adapter_register_touch(&touch_cfg);
-}
-
-/**********************************************************************************************************
- *
- * Display Function
- *
- **********************************************************************************************************/
 lv_display_t *bsp_display_start(void)
 {
     bsp_display_cfg_t cfg = {
@@ -610,8 +477,6 @@ lv_display_t *bsp_display_start_with_config(bsp_display_cfg_t *cfg)
 
     BSP_NULL_CHECK(disp = bsp_display_lcd_init(cfg), NULL);
 
-    BSP_NULL_CHECK(disp_indev = bsp_display_indev_init(cfg, disp), NULL);
-
     BSP_ERROR_CHECK_RETURN_NULL(bsp_display_brightness_init());
 
     ESP_ERROR_CHECK(esp_lv_adapter_start());
@@ -626,41 +491,8 @@ lv_indev_t *bsp_display_get_input_dev(void)
 
 esp_err_t bsp_display_rotation_set(bsp_display_rotation_t rotation)
 {
-    if (panel_handle == NULL || io_handle == NULL)
-    {
-        ESP_LOGE(TAG, "Panel or IO handle is not initialized");
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    uint8_t madctl = 0x00;
-
-    switch (rotation)
-    {
-    case BSP_DISPLAY_ROTATE_0:
-        madctl = 0x00;
-        break;
-    case BSP_DISPLAY_ROTATE_90:
-        madctl = 0x60;
-        break;
-    case BSP_DISPLAY_ROTATE_180:
-        madctl = 0xC0;
-        break;
-    case BSP_DISPLAY_ROTATE_270:
-        madctl = 0xA0;
-        break;
-    default:
-        ESP_LOGE(TAG, "Invalid rotation value: %d", rotation);
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    uint32_t lcd_cmd = 0x36;
-    lcd_cmd &= 0xff;
-    lcd_cmd <<= 8;
-    lcd_cmd |= 0x02 << 24;
-
-    ESP_LOGI(TAG, "Set display rotation: %d (MADCTL=0x%02X)", rotation, madctl);
-
-    return esp_lcd_panel_io_tx_param(io_handle, lcd_cmd, &madctl, 1);
+    (void)rotation;
+    return ESP_OK;
 }
 
 bool bsp_display_lock(uint32_t timeout_ms)

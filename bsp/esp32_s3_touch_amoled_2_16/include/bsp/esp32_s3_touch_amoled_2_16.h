@@ -41,23 +41,21 @@
 #define BSP_I2S_DSIN          (GPIO_NUM_10)
 #define BSP_POWER_AMP_IO      (GPIO_NUM_46)
 
-/* Display */
-#define BSP_LCD_CS        (GPIO_NUM_12)
-#define BSP_LCD_PCLK      (GPIO_NUM_38)
-#define BSP_LCD_DATA0     (GPIO_NUM_4)
-#define BSP_LCD_DATA1     (GPIO_NUM_5)
-#define BSP_LCD_DATA2     (GPIO_NUM_6)
-#define BSP_LCD_DATA3     (GPIO_NUM_7)
+/* Display (Waveshare ESP32-S3-LCD-1.3 ST7789V2 SPI) */
+#define BSP_LCD_DC            (GPIO_NUM_38)
+#define BSP_LCD_CS            (GPIO_NUM_39)
+#define BSP_LCD_PCLK          (GPIO_NUM_40)
+#define BSP_LCD_DATA0         (GPIO_NUM_41)   /* MOSI */
+#define BSP_LCD_RST           (GPIO_NUM_42)
+#define BSP_LCD_BACKLIGHT     (GPIO_NUM_20)
 
-#define BSP_LCD_BACKLIGHT     (GPIO_NUM_NC)
-#define BSP_LCD_RST           (GPIO_NUM_39)
-#define BSP_LCD_TOUCH_RST     (GPIO_NUM_40)
-#define BSP_LCD_TOUCH_INT     (GPIO_NUM_11)
+#define BSP_LCD_TOUCH_RST     (GPIO_NUM_NC)
+#define BSP_LCD_TOUCH_INT     (GPIO_NUM_NC)
 
-/* uSD card */
-#define BSP_SD_D0            (GPIO_NUM_3)
-#define BSP_SD_CMD           (GPIO_NUM_1)
-#define BSP_SD_CLK           (GPIO_NUM_2)
+/* uSD card (ranura TF integrada en Waveshare ESP32-S3-LCD-1.3) */
+#define BSP_SD_D0             (GPIO_NUM_16)
+#define BSP_SD_CMD            (GPIO_NUM_18)
+#define BSP_SD_CLK            (GPIO_NUM_21)
 
 #ifdef __cplusplus
 extern "C" {
